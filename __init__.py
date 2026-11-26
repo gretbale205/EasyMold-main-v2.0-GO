@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: 2026 Eddy Moncada Garcia
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Metadata lives in blender_manifest.toml (Blender extension format).
+__version__ = "2.0.0"
+bl_info = {
+    "name": "EasyMold",
+    "author": "Eddy Moncada Garcia",
+    "version": (2, 0, 0),
+    "blender": (5, 3, 0),
+    "location": "View3D > Sidebar > EasyMold",
+    "description": "Automated 3D-printable mold engineering, verification & multi-variant optimization",
+    "category": "Mesh",
+}
+
+if "bpy" in locals():
+    import importlib
+    importlib.reload(i18n)
+    importlib.reload(analysis)
+    importlib.reload(collision_engine)
+    importlib.reload(demolding_engine)
+    importlib.reload(parting_line_engine)
+    importlib.reload(cutting_engine)
+    importlib.reload(multi_part_engine)
+    importlib.reload(cut_optimizer)
+    importlib.reload(clamping_analysis)
+    importlib.reload(fastening_engine)
+    importlib.reload(animation_engine)
+    importlib.reload(material_profiles)
+    importlib.reload(pouring_engine)
+    importlib.reload(vent_engine)
+    importlib.reload(wall_thickness_engine)
+    importlib.reload(sealing_engine)
+    importlib.reload(mechanical_safety_engine)
+    importlib.reload(channel_collision)
+    importlib.reload(leak_engine)
+    importlib.reload(stl_validation_engine)
+    importlib.reload(printability_engine)
+    importlib.reload(feature_validation)
+    importlib.reload(export_gate)
+    importlib.reload(manufacturing_bundle)
+    importlib.reload(project_history_engine)
+    importlib.reload(report_data_collector)
+    importlib.reload(report_html_renderer)
+    importlib.reload(screenshot_capture)
+    importlib.reload(cross_section_renderer)
+    importlib.reload(report_pdf_exporter)
+    importlib.reload(model_analyzer)
+    importlib.reload(variant_generator)
+    importlib.reload(variant_runner)
+    importlib.reload(scoring_engine)
+    importlib.reload(best_design_simulator)
+    importlib.reload(variant_report)
+    importlib.reload(system_verification)
+    importlib.reload(backup_manager)
+    importlib.reload(docs_generator)
+    importlib.reload(release_manager)
+    importlib.reload(advanced_topology_analyzer)
+    importlib.reload(auto_mold_orchestrator)
+    importlib.reload(hole_manager)
+    importlib.reload(error_reporter)
+    importlib.reload(export)
+    importlib.reload(utils)
+    importlib.reload(properties)
+    importlib.reload(preview)
+    importlib.reload(operators)
+    importlib.reload(ui)
+else:
+    import os
+    import bpy
+    from . import (i18n, analysis, collision_engine, demolding_engine,
+                   parting_line_engine, cutting_engine, multi_part_engine, cut_optimizer,
+                   clamping_analysis, fastening_engine, animation_engine,
+                   material_profiles, pouring_engine, vent_engine, wall_thickness_engine,
+                   sealing_engine, mechanical_safety_engine, channel_collision, leak_engine,
+                   stl_validation_engine, printability_engine, feature_validation,
+                   export_gate, manufacturing_bundle,
+                   project_history_engine, report_data_collector, report_html_renderer,
+                   screenshot_capture, cross_section_renderer, report_pdf_exporter,
+                   model_analyzer, variant_generator, variant_runner, scoring_engine,
+                   best_design_simulator, variant_report,
+                   system_verification, backup_manager, docs_generator, release_manager,
+                   advanced_topology_analyzer, auto_mold_orchestrator, hole_manager, error_reporter,
+                   export, utils, properties, preview, operators, ui)
+
+# The built-in presets ship in presets/easymold/ (Blender's preset system finds them with the user's own).
+ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def register():
+    bpy.utils.register_preset_path(ADDON_DIR)
+    i18n.register()
+    properties.register()
+    preview.register()
+    operators.register()
+    ui.register()
+
+
+def unregister():
+    ui.unregister()
+    operators.unregister()
+    preview.unregister()
+    properties.unregister()
+    i18n.unregister()
+    bpy.utils.unregister_preset_path(ADDON_DIR)
+
+
+if __name__ == "__main__":
+    register()
