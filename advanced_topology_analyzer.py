@@ -733,3 +733,7 @@ def analyze_semantic_topology(
         warnings=warnings,
         reasons=reasons,
     )
+
+
+# Stage 12 Wizard alias
+analyze_model_semantic = analyze_semantic_topology

@@ -59,6 +59,9 @@ if "bpy" in locals():
     importlib.reload(auto_mold_orchestrator)
     importlib.reload(hole_manager)
     importlib.reload(error_reporter)
+    importlib.reload(mold_boolean_engine)
+    importlib.reload(draft_heatmap_engine)
+    importlib.reload(printer_profiles)
     importlib.reload(export)
     importlib.reload(utils)
     importlib.reload(properties)
@@ -81,6 +84,7 @@ else:
                    best_design_simulator, variant_report,
                    system_verification, backup_manager, docs_generator, release_manager,
                    advanced_topology_analyzer, auto_mold_orchestrator, hole_manager, error_reporter,
+                   mold_boolean_engine, draft_heatmap_engine, printer_profiles,
                    export, utils, properties, preview, operators, ui)
 
 # The built-in presets ship in presets/easymold/ (Blender's preset system finds them with the user's own).

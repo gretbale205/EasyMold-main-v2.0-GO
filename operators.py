@@ -12,10 +12,10 @@ from mathutils import Vector
 
 from . import (advanced_topology_analyzer, animation_engine, auto_mold_orchestrator, backup_manager, best_design_simulator, channel_collision,
                clamping_analysis, collision_engine, cross_section_renderer, cut_optimizer,
-               cutting_engine, demolding_engine, docs_generator, error_reporter, export, export_gate,
+               cutting_engine, demolding_engine, docs_generator, draft_heatmap_engine, error_reporter, export, export_gate,
                fastening_engine, feature_validation, hole_manager, i18n, leak_engine, manufacturing_bundle,
                material_profiles, mechanical_safety_engine, model_analyzer, pouring_engine,
-               preview, printability_engine, project_history_engine, release_manager,
+               preview, printability_engine, printer_profiles, project_history_engine, release_manager,
                report_data_collector, report_html_renderer, report_pdf_exporter, scoring_engine, screenshot_capture,
                sealing_engine, stl_validation_engine, system_verification, utils,
                variant_generator, variant_report, variant_runner, vent_engine,
@@ -1863,6 +1863,229 @@ class EASYMOLD_OT_auto_fix_error(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class EASYMOLD_OT_toggle_simple_mode(bpy.types.Operator):
+    bl_idname = "object.easymold_toggle_simple_mode"
+    bl_label = "Mod Değiştir"
+    bl_description = "Kolay Mod (Sihirbaz) ve Gelişmiş Mod arasında geçiş yap"
+    bl_options = {'REGISTER'}
+
+    enable: bpy.props.BoolProperty(name="Kolay Mod", default=False)
+
+    def execute(self, context):
+        props = getattr(context.scene, "easymold_props", None)
+        if props is not None:
+            props.simple_mode = bool(self.enable)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_analyze(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_analyze"
+    bl_label = "1. Modeli Analiz Et"
+    bl_description = "Seçili modeli anlamsal analiz et, yazıcı tabla sığma ve kürlenme uyumu kontrolü yap (Stage 11A + 13B)"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        source = utils.resolve_source(context.active_object)
+        if source is None:
+            self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
+            return {'CANCELLED'}
+        props = context.scene.easymold_props
+        res = advanced_topology_analyzer.analyze_model_semantic(source)
+        context.scene.easymold_wizard_analysis = res.turkish_summary
+
+        fit = printer_profiles.check_printer_and_material(
+            res.bbox_mm,
+            printer_id=getattr(props, "wizard_printer_profile", "BAMBU_256"),
+            cast_preset_id=getattr(props, "wizard_cast_preset", "SILICONE_TIN"),
+            margin_mm=float(getattr(props, "margin", 10.0)),
+        )
+        context.scene.easymold_wizard_fit_summary = fit.summary_tr
+
+        vset = getattr(context.scene, "easymold_variant_settings", None)
+        if vset is not None:
+            vset.semantic_analysis_json = json.dumps(res.to_dict(), ensure_ascii=False)
+            vset.semantic_analysis_summary = res.turkish_summary
+            vset.last_error_report_text = ""
+        level = 'INFO' if (res.status == 'PASS' and fit.status == 'PASS') else 'WARNING'
+        self.report({level}, f"{res.turkish_summary} | {fit.summary_tr}")
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_draft_heatmap(bpy.types.Operator):
+    bl_idname = "object.easymold_draft_heatmap"
+    bl_label = "Draft / Undercut Isı Haritası"
+    bl_description = "3 renkli çıkarılabilirlik ısı haritası boya (Yeşil=Güvenli, Sarı=Dik Duvar, Kırmızı=Ters Açı) ve silüet ayrım çizgisini tespit et"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    pull_axis: bpy.props.StringProperty(default="Z")
+
+    def execute(self, context):
+        source = utils.resolve_source(context.active_object)
+        if source is None:
+            self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
+            return {'CANCELLED'}
+        rep = draft_heatmap_engine.analyze_draft_and_silhouette(
+            source, pull_axis=self.pull_axis or "Z", min_draft_deg=2.0, paint=True
+        )
+        context.scene.easymold_draft_heatmap_summary = rep.summary_tr
+        level = 'INFO' if rep.status == 'PASS' else 'WARNING'
+        self.report({level}, rep.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_explode_toggle(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_explode_toggle"
+    bl_label = "Patlat / Kapat"
+    bl_description = "Üretilen kalıp parçalarını patlatılmış veya kapalı montaj görünümüne geçir"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    explode: bpy.props.BoolProperty(default=True)
+
+    def execute(self, context):
+        source = utils.resolve_source(context.active_object)
+        res = auto_mold_orchestrator.toggle_automold_explode(source, explode=bool(self.explode))
+        level = 'INFO' if res["ok"] else 'WARNING'
+        self.report({level}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_create_fit_test_plate(bpy.types.Operator):
+    bl_idname = "object.easymold_create_fit_test_plate"
+    bl_label = "Tolerans Test Plakası Oluştur"
+    bl_description = "3D yazıcınız için 0.15-0.35 mm pim-yuva boşluğu kalibrasyon plakası ve test pimi üret"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        res = printer_profiles.create_fit_test_plate(context=context)
+        self.report({'INFO'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_generate(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_generate"
+    bl_label = "2. Kalıbı Otomatik Üret"
+    bl_description = "Analiz sonucuna göre kalıp gövdesi, maça, cıvata, pim ve kanalları otomatik üret (Stage 11B)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = utils.resolve_source(context.active_object)
+        if source is None:
+            self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
+            return {'CANCELLED'}
+
+        wm = context.window_manager
+        vset = getattr(context.scene, "easymold_variant_settings", None)
+        sem = advanced_topology_analyzer.analyze_model_semantic(source)
+        context.scene.easymold_wizard_analysis = sem.turkish_summary
+        if vset is not None:
+            vset.semantic_analysis_json = json.dumps(sem.to_dict(), ensure_ascii=False)
+            vset.semantic_analysis_summary = sem.turkish_summary
+
+        def _on_progress(step_idx: int, total_steps: int, msg: str) -> None:
+            try:
+                wm.easymold_progress = float(step_idx) / float(max(total_steps, 1))
+                wm.easymold_status = msg
+                wm.progress_update(step_idx)
+            except Exception:
+                pass
+
+        wm.easymold_running = True
+        try:
+            try:
+                wm.progress_begin(0, 5)
+            except Exception:
+                pass
+            res = auto_mold_orchestrator.auto_generate_mold(
+                source,
+                context=context,
+                semantic_report=sem,
+                progress_callback=_on_progress,
+            )
+        finally:
+            try:
+                wm.progress_end()
+            except Exception:
+                pass
+            wm.easymold_running = False
+            wm.easymold_progress = 0.0
+            wm.easymold_status = ""
+
+        if vset is not None:
+            vset.auto_mold_last_report = res.summary_tr
+
+        if res.status == auto_mold_orchestrator.FAIL:
+            err_txt = error_reporter.format_error_report(
+                "AUTO_MOLD_GENERATION_FAILED",
+                res.summary_tr,
+                [
+                    "Otomatik Düzelt (Auto-Fix) ile modeli onarıp tekrar deneyin.",
+                    "Hata raporunu Kopyala veya TXT İndir ile kaydedin.",
+                ],
+            )
+            if vset is not None:
+                vset.last_error_report_text = err_txt
+                vset.last_error_report_status = res.summary_tr
+            self.report({'ERROR'}, res.summary_tr)
+            return {'FINISHED'}
+
+        if vset is not None:
+            vset.last_error_report_text = ""
+        self.report({'INFO'}, res.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_export(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_export"
+    bl_label = "3. Dışa Aktar"
+    bl_description = "Üretilen kalıp parçalarını STL veya 3MF olarak dışa aktar"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        source = utils.resolve_source(context.active_object)
+        if source is None:
+            self.report({'WARNING'}, "Dışa aktarmak için önce kaynak modeli seçin.")
+            return {'CANCELLED'}
+
+        # 1. If a standard EasyMold result collection exists, delegate to existing object.easymold_export
+        if utils.find_result(source) is not None:
+            return bpy.ops.object.easymold_export()
+
+        # 2. Otherwise export the Stage 11B AutoMold collection pieces via export.export_pieces
+        coll_name = f"EM_AutoMold_{source.name}"
+        coll = bpy.data.collections.get(coll_name)
+        if coll is None:
+            self.report({'WARNING'}, "Önce '2. Kalıbı Otomatik Üret' adımını çalıştırın.")
+            return {'CANCELLED'}
+
+        pieces = [
+            o for o in coll.objects
+            if o.type == 'MESH' and (o.name.startswith("EM_AutoMold_Part_") or o.name.startswith("EM_AutoMold_Core_"))
+        ]
+        if not pieces:
+            self.report({'WARNING'}, "Dışa aktarılacak kalıp parçası bulunamadı.")
+            return {'CANCELLED'}
+
+        props = context.scene.easymold_props
+        folder = bpy.path.abspath(props.export_folder) if getattr(props, "export_folder", "") else ""
+        if not folder or not os.path.isabs(folder):
+            folder = os.path.join(_resolve_report_dir(context.scene), "easymold_export")
+        fmt = getattr(props, "export_format", "STL") or "STL"
+
+        try:
+            paths, _info = export.export_pieces(pieces, folder, fmt, source.name)
+        except Exception as exc:
+            err_txt = error_reporter.format_error_report("WIZARD_EXPORT_FAILED", str(exc))
+            vset = getattr(context.scene, "easymold_variant_settings", None)
+            if vset is not None:
+                vset.last_error_report_text = err_txt
+                vset.last_error_report_status = f"Dışa aktarma hatası: {exc}"
+            self.report({'ERROR'}, f"Dışa aktarma hatası: {exc}")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Dışa aktarıldı ({fmt}): {len(paths)} dosya -> {folder}")
+        return {'FINISHED'}
+
+
 classes = (
     EASYMOLD_OT_add_preset,
     EASYMOLD_OT_generate,
@@ -1917,6 +2140,13 @@ classes = (
     EASYMOLD_OT_copy_error_report,
     EASYMOLD_OT_download_error_txt,
     EASYMOLD_OT_auto_fix_error,
+    EASYMOLD_OT_toggle_simple_mode,
+    EASYMOLD_OT_wizard_analyze,
+    EASYMOLD_OT_draft_heatmap,
+    EASYMOLD_OT_wizard_explode_toggle,
+    EASYMOLD_OT_create_fit_test_plate,
+    EASYMOLD_OT_wizard_generate,
+    EASYMOLD_OT_wizard_export,
     EASYMOLD_OT_add_cut_plane,
     EASYMOLD_OT_slice_piece,
     EASYMOLD_OT_arrange_inspect,

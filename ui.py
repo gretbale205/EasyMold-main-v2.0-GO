@@ -37,11 +37,138 @@ def _flags(props):
     }
 
 
+class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
+    """Stage 12 One-Click Mold Wizard (Simple Mode)."""
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'EasyMold'
+    bl_label = 'Kolay Mod — Kalıp Sihirbazı'
+
+    @classmethod
+    def poll(cls, context):
+        props = getattr(getattr(context, "scene", None), "easymold_props", None)
+        return bool(getattr(props, "simple_mode", True))
+
+    def draw_header(self, context):
+        row = self.layout.row(align=True)
+        row.scale_x = 0.75
+        is_tr = i18n.is_tr()
+        op_tr = row.operator("easymold.set_language", text="TR", depress=is_tr)
+        op_tr.lang = 'TR'
+        op_en = row.operator("easymold.set_language", text="EN", depress=not is_tr)
+        op_en.lang = 'EN'
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        props = scene.easymold_props
+        vset = getattr(scene, "easymold_variant_settings", None)
+        wm = context.window_manager
+
+        if wm.easymold_running:
+            layout.progress(factor=wm.easymold_progress, type='BAR', text=wm.easymold_status)
+            layout.label(text=tr("Press Esc to cancel"), icon='CANCEL')
+            return
+
+        source = utils.resolve_source(context.active_object)
+        if source is None:
+            layout.label(text="Başlamak için bir 3D mesh seçin", icon='INFO')
+        else:
+            layout.label(text=f"Seçili Model: {source.name}", icon='MESH_DATA')
+
+        # Quick Material & Printer Selectors (Wizard 2.0 - Stage 13C)
+        pbox = layout.box()
+        pbox.prop(props, "wizard_cast_preset", text="Döküm")
+        pbox.prop(props, "wizard_printer_profile", text="Yazıcı")
+
+        # Step 1: Analyze
+        b1 = layout.box()
+        r1 = b1.row()
+        r1.scale_y = 1.4
+        r1.operator("object.easymold_wizard_analyze", text="1. Modeli Analiz Et", icon='VIEWZOOM')
+        wiz_summary = getattr(scene, "easymold_wizard_analysis", "")
+        if wiz_summary:
+            _wrap_label(b1, wiz_summary, icon='INFO', width=36)
+        fit_summary = getattr(scene, "easymold_wizard_fit_summary", "")
+        if fit_summary:
+            fbox = b1.box()
+            fbox.alert = ("UYARI" in fit_summary or "aşıyor" in fit_summary)
+            _wrap_label(fbox, fit_summary, icon='ERROR' if fbox.alert else 'CHECKMARK', width=36)
+
+        # Step 2: Auto Generate
+        b2 = layout.box()
+        b2.prop(props, "wizard_part_count", text="Parça Sayısı")
+        if props.wizard_part_count == '9':
+            tbox = b2.box()
+            tbox.label(text="Alt / Orta / Üst Kalınlık & Genişlik (mm)", icon='MESH_GRID')
+            # Üst
+            tu = tbox.column(align=True)
+            tu.label(text="Üst Katman:")
+            ru = tu.row(align=True)
+            ru.prop(props, "tier_top_width_mm", text="Genişlik")
+            ru.prop(props, "tier_top_thickness_mm", text="Kalınlık")
+            tu.prop(props, "tier_top_height_pct", text="Yükseklik %")
+            # Orta
+            tm = tbox.column(align=True)
+            tm.label(text="Orta Katman:")
+            rm = tm.row(align=True)
+            rm.prop(props, "tier_middle_width_mm", text="Genişlik")
+            rm.prop(props, "tier_middle_thickness_mm", text="Kalınlık")
+            tm.prop(props, "tier_middle_height_pct", text="Yükseklik %")
+            # Alt
+            tb = tbox.column(align=True)
+            tb.label(text="Alt Katman:")
+            rb = tb.row(align=True)
+            rb.prop(props, "tier_bottom_width_mm", text="Genişlik")
+            rb.prop(props, "tier_bottom_thickness_mm", text="Kalınlık")
+            tb.prop(props, "tier_bottom_height_pct", text="Yükseklik %")
+        r2 = b2.row()
+        r2.scale_y = 1.5
+        r2.operator("object.easymold_wizard_generate", text="2. Kalıbı Otomatik Üret", icon='MOD_BUILD')
+        if vset is not None and vset.auto_mold_last_report:
+            _wrap_label(b2, vset.auto_mold_last_report, icon='CHECKMARK', width=36)
+
+        # Quick Viewport Controls (Explode / Assemble / Heatmap)
+        vrow = b2.row(align=True)
+        vrow.operator("object.easymold_wizard_explode_toggle", text="Patlat", icon='MOD_EXPLODE').explode = True
+        vrow.operator("object.easymold_wizard_explode_toggle", text="Kapat", icon='SNAP_ON').explode = False
+        vrow.operator("object.easymold_draft_heatmap", text="Isı Haritası", icon='COLOR')
+        hm_summary = getattr(scene, "easymold_draft_heatmap_summary", "")
+        if hm_summary:
+            _wrap_label(b2, hm_summary, icon='INFO', width=36)
+
+        # Step 3: Export
+        b3 = layout.box()
+        b3.row().prop(props, "export_format", expand=True)
+        r3 = b3.row()
+        r3.scale_y = 1.4
+        r3.operator("object.easymold_wizard_export", text="3. Dışa Aktar", icon='EXPORT')
+
+        # Inline Error Reporter actions if wizard encountered an error
+        if vset is not None and vset.last_error_report_text:
+            ebox = layout.box()
+            ebox.alert = True
+            ebox.label(text="Hata Tespit Edildi", icon='ERROR')
+            erow = ebox.row(align=True)
+            erow.operator("object.easymold_copy_error_report", text="Kopyala", icon='COPYDOWN')
+            erow.operator("object.easymold_download_error_txt", text="TXT İndir", icon='FILE_TEXT')
+            ebox.operator("object.easymold_auto_fix_error", text="Otomatik Düzelt (Auto-Fix)", icon='MODIFIER')
+
+        layout.separator()
+        adv = layout.row()
+        adv.operator("object.easymold_toggle_simple_mode", text="Gelişmiş Moda Geç", icon='PREFERENCES').enable = False
+
+
 class VIEW3D_PT_easymold(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'EasyMold'
     bl_label = 'Mold Generator'
+
+    @classmethod
+    def poll(cls, context):
+        props = getattr(getattr(context, "scene", None), "easymold_props", None)
+        return not bool(getattr(props, "simple_mode", False))
 
     def draw_header(self, context):
         row = self.layout.row(align=True)
@@ -61,6 +188,9 @@ class VIEW3D_PT_easymold(bpy.types.Panel):
             layout.progress(factor=wm.easymold_progress, type='BAR', text=wm.easymold_status)
             layout.label(text=tr("Press Esc to cancel"), icon='CANCEL')
             return
+
+        wrow = layout.row()
+        wrow.operator("object.easymold_toggle_simple_mode", text="Kolay Moda Dön (Sihirbaz)", icon='AUTO').enable = True
 
         source = utils.resolve_source(context.active_object)
         if source is None:
@@ -223,6 +353,9 @@ class _SubPanel:
 
     @classmethod
     def poll(cls, context):
+        props = getattr(getattr(context, "scene", None), "easymold_props", None)
+        if bool(getattr(props, "simple_mode", False)):
+            return False
         return not context.window_manager.easymold_running
 
 
@@ -1234,6 +1367,10 @@ class VIEW3D_PT_easymold_semantic(_SubPanel, bpy.types.Panel):
         row.scale_y = 1.2
         row.operator("object.easymold_semantic_analyze", text="Modeli Anlamsal Analiz Et", icon='VIEWZOOM')
 
+        arow = layout.row(align=True)
+        arow.operator("object.easymold_draft_heatmap", text="Draft / Undercut Haritası", icon='COLOR')
+        arow.operator("object.easymold_create_fit_test_plate", text="Tolerans Test Plakası", icon='MOD_BUILD')
+
         if vset is not None and vset.semantic_analysis_summary:
             sbox = layout.box()
             _wrap_label(sbox, vset.semantic_analysis_summary, icon='INFO', width=36)
@@ -1321,6 +1458,7 @@ class VIEW3D_PT_easymold_export(_SubPanel, bpy.types.Panel):
 
 classes = (
     EASYMOLD_MT_presets,
+    VIEW3D_PT_easymold_wizard,
     VIEW3D_PT_easymold,
     VIEW3D_PT_easymold_usability,
     VIEW3D_PT_easymold_materials_cast,

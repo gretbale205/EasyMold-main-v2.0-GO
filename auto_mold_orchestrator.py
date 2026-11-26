@@ -33,8 +33,10 @@ from mathutils import Matrix, Vector
 
 from . import (
     advanced_topology_analyzer as ata,
+    export,
     fastening_engine,
     model_analyzer,
+    mold_boolean_engine,
     multi_part_engine,
     pouring_engine,
     utils,
@@ -93,6 +95,36 @@ class AutoMoldResult:
         }
 
 
+def _clamp_point_to_aabb(pt: Vector, lo: Vector, hi: Vector) -> Vector:
+    return Vector((
+        max(lo.x, min(hi.x, float(pt.x))),
+        max(lo.y, min(hi.y, float(pt.y))),
+        max(lo.z, min(hi.z, float(pt.z))),
+    ))
+
+
+def _clamp_segment_to_aabb(
+    p_start: Vector,
+    p_end: Vector,
+    mold_lo: Vector,
+    mold_hi: Vector,
+    pad: float = 2.0,
+) -> Tuple[Vector, Vector]:
+    """Clamp cutter endpoints strictly inside [mold_lo - pad, mold_hi + pad] to prevent runaway viewport beams."""
+    lo = mold_lo - Vector((pad, pad, pad))
+    hi = mold_hi + Vector((pad, pad, pad))
+    s = _clamp_point_to_aabb(p_start, lo, hi)
+    e = _clamp_point_to_aabb(p_end, lo, hi)
+    if (e - s).length < 0.5:
+        d = p_end - p_start
+        if d.length > 1e-6:
+            d.normalize()
+        else:
+            d = Vector((0.0, 0.0, 1.0))
+        e = _clamp_point_to_aabb(s + d * max(pad * 2.0, 4.0), lo, hi)
+    return s, e
+
+
 def _create_cylinder_cutter(
     name: str,
     p_start: Vector,
@@ -100,8 +132,11 @@ def _create_cylinder_cutter(
     radius_mm: float,
     coll: Any,
     segments: int = 16,
+    clamp_aabb: Optional[Tuple[Vector, Vector]] = None,
 ) -> Any:
     """Create a cylinder mesh object aligned from `p_start` to `p_end` in `coll`."""
+    if clamp_aabb is not None:
+        p_start, p_end = _clamp_segment_to_aabb(p_start, p_end, clamp_aabb[0], clamp_aabb[1], pad=2.0)
     vec = p_end - p_start
     length = float(vec.length)
     if length < 1e-4:
@@ -132,6 +167,7 @@ def _create_cylinder_cutter(
     rot_q = Vector((0.0, 0.0, 1.0)).rotation_difference(vec.normalized())
     obj.matrix_world = Matrix.Translation(mid) @ rot_q.to_matrix().to_4x4()
     obj.display_type = 'WIRE'
+    obj.hide_render = True
     obj["easymold_hardware_cutter"] = True
     coll.objects.link(obj)
     return obj
@@ -204,8 +240,148 @@ def _create_separate_core_piece(
     mesh = utils.box_mesh(cname, lo, hi)
     obj = bpy.data.objects.new(cname, mesh)
     obj["easymold_core_component_id"] = int(comp.component_id)
+    export.set_down(obj, [Vector((0.0, 0.0, -1.0))])
     coll.objects.link(obj)
     return obj
+
+
+def _build_9_piece_tiered_mold(
+    source: Any,
+    work_source: Any,
+    props: Any,
+    bmin: Vector,
+    bmax: Vector,
+    master_mesh: Any,
+    coll_name: str,
+) -> Tuple[Any, List[Any], Any]:
+    """Build a 9-piece (3×3) mold divided into Alt/Orta/Ust tiers × Sol/Orta/Sag columns,
+    honoring per-tier height (%), thickness (Y mm), and width (X mm).
+    """
+    margin = float(getattr(props, "margin", 10.0)) if props is not None else 10.0
+    m_lo = bmin - Vector((margin, margin, margin))
+    m_hi = bmax + Vector((margin, margin, margin))
+    cx = (m_lo.x + m_hi.x) * 0.5
+    cy = (m_lo.y + m_hi.y) * 0.5
+    default_w = max(m_hi.x - m_lo.x, 4.0)
+    default_t = max(m_hi.y - m_lo.y, 4.0)
+    total_h = max(m_hi.z - m_lo.z, 6.0)
+
+    hb = float(getattr(props, "tier_bottom_height_pct", 33.3)) if props is not None else 33.3
+    hm = float(getattr(props, "tier_middle_height_pct", 33.4)) if props is not None else 33.4
+    ht = float(getattr(props, "tier_top_height_pct", 33.3)) if props is not None else 33.3
+    h_sum = max(hb + hm + ht, 1e-6)
+    z0 = m_lo.z
+    z1 = z0 + total_h * (hb / h_sum)
+    z2 = z1 + total_h * (hm / h_sum)
+    z3 = m_hi.z
+
+    wb = float(getattr(props, "tier_bottom_width_mm", 0.0)) if props is not None else 0.0
+    wm = float(getattr(props, "tier_middle_width_mm", 0.0)) if props is not None else 0.0
+    wt = float(getattr(props, "tier_top_width_mm", 0.0)) if props is not None else 0.0
+
+    tb = float(getattr(props, "tier_bottom_thickness_mm", 0.0)) if props is not None else 0.0
+    tm = float(getattr(props, "tier_middle_thickness_mm", 0.0)) if props is not None else 0.0
+    tt = float(getattr(props, "tier_top_thickness_mm", 0.0)) if props is not None else 0.0
+
+    tiers = [
+        ("Alt", z0, z1, wb if wb > 0.0 else default_w, tb if tb > 0.0 else default_t),
+        ("Orta", z1, z2, wm if wm > 0.0 else default_w, tm if tm > 0.0 else default_t),
+        ("Ust", z2, z3, wt if wt > 0.0 else default_w, tt if tt > 0.0 else default_t),
+    ]
+    cols = ("Sol", "Orta", "Sag")
+
+    coll = bpy.data.collections.new(coll_name)
+    bpy.context.scene.collection.children.link(coll)
+    coll[utils.SOURCE] = source
+    coll[utils.ROLE] = 'RESULT'
+
+    master_obj = bpy.data.objects.new("EM_AutoMold_MasterPreview", master_mesh.copy())
+    master_obj.data.materials.clear()
+    master_obj.data.materials.append(utils.get_material('SILICONE'))
+    master_obj.show_transparent = True
+    coll.objects.link(master_obj)
+
+    builder = utils.MoldBuilder(work_source, props, 'PLAN')
+    piece_objs: List[Any] = []
+    try:
+        builder.prepare(use_layout=False)
+        for tier_name, za, zb, tier_w, tier_t in tiers:
+            x_min = cx - tier_w * 0.5
+            col_w = tier_w / 3.0
+            y_min = cy - tier_t * 0.5
+            y_max = cy + tier_t * 0.5
+            for c_idx, col_name in enumerate(cols):
+                xa = x_min + c_idx * col_w
+                xb = xa + col_w
+                pname = f"EM_AutoMold_{tier_name}_{col_name}"
+                cell_lo = Vector((xa, y_min, za))
+                cell_hi = Vector((xb, y_max, zb))
+                cell_block = builder.add_object(f"_tmp_{pname}", utils.box_mesh(f"_tmp_{pname}", cell_lo, cell_hi))
+                if _aabb_overlaps(cell_lo, cell_hi, bmin, bmax, pad=0.1):
+                    bres = mold_boolean_engine.safe_boolean(cell_block, builder.target, 'DIFFERENCE')
+                    if not bres.ok:
+                        builder.boolean(cell_block, builder.target, 'DIFFERENCE')
+                piece_mesh = cell_block.data.copy()
+                piece_mesh.name = pname
+                p_obj = bpy.data.objects.new(pname, piece_mesh)
+                p_obj["easymold_tier"] = tier_name
+                p_obj["easymold_col"] = col_name
+                export.set_down(p_obj, [Vector((0.0, 0.0, -1.0))])
+                coll.objects.link(p_obj)
+                piece_objs.append(p_obj)
+    finally:
+        builder.discard()
+
+    return coll, piece_objs, master_obj
+
+
+def toggle_automold_explode(source: Any, explode: bool = True, distance_mm: float = 18.0) -> Dict[str, Any]:
+    """Explode or re-assemble pieces in `EM_AutoMold_{source.name}` non-destructively."""
+    if source is None:
+        return {"ok": False, "moved": 0, "summary_tr": "Kaynak model seçili değil."}
+    coll = bpy.data.collections.get(f"EM_AutoMold_{source.name}")
+    if coll is None:
+        return {"ok": False, "moved": 0, "summary_tr": "Önce otomatik kalıp üretin."}
+
+    pieces = [
+        o for o in coll.objects
+        if o.type == 'MESH' and (
+            o.name.startswith("EM_AutoMold_Part_")
+            or o.name.startswith("EM_AutoMold_Core_")
+            or o.get("easymold_tier") is not None
+        )
+    ]
+    if not pieces:
+        return {"ok": False, "moved": 0, "summary_tr": "Patlatılacak kalıp parçası bulunamadı."}
+
+    # Compute center of all pieces in closed position
+    centers = []
+    for p in pieces:
+        prev = Vector(p.get("easymold_explode_shift", (0.0, 0.0, 0.0)))
+        lo, hi = _aabb_world(p)
+        centers.append(((lo + hi) * 0.5) - prev)
+    avg_center = sum(centers, Vector((0.0, 0.0, 0.0))) / float(len(centers))
+
+    moved = 0
+    for p, c_closed in zip(pieces, centers):
+        prev = Vector(p.get("easymold_explode_shift", (0.0, 0.0, 0.0)))
+        # First return to closed position
+        p.location -= prev
+        if explode:
+            d = c_closed - avg_center
+            if d.length < 1e-4:
+                d = Vector((0.0, 0.0, 1.0))
+            else:
+                d.normalize()
+            shift = d * float(distance_mm)
+            p.location += shift
+            p["easymold_explode_shift"] = (float(shift.x), float(shift.y), float(shift.z))
+        else:
+            p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+        moved += 1
+
+    action_tr = "Patlatılmış görünüme geçildi" if explode else "Kapalı montaj görünümüne dönüldü"
+    return {"ok": True, "moved": moved, "summary_tr": f"{action_tr} ({moved} parça)."}
 
 
 def auto_generate_mold(
@@ -214,6 +390,7 @@ def auto_generate_mold(
     *,
     semantic_report: Optional[ata.SemanticAnalysisResult] = None,
     weld_tolerance_mm: float = 0.5,
+    target_parts: Optional[int] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     inject_fault: Optional[str] = None,
 ) -> AutoMoldResult:
@@ -316,21 +493,40 @@ def auto_generate_mold(
             props.use_sprues = True
 
         master_mesh, cavity_mesh, bmin, bmax, size = multi_part_engine.prepare_cavity_base(work_source, props)
-        plan = variant_runner._build_cut_plan_for_config(chosen_cfg, bmin, bmax)
         coll_name = f"EM_AutoMold_{source.name}"
         existing_coll = bpy.data.collections.get(coll_name)
         if existing_coll is not None:
             utils.delete_collection(existing_coll)
 
-        coll, piece_objs, master_obj, _vals = multi_part_engine.build_plan_into_collection(
-            work_source, props, plan, coll_name, master_mesh, cavity_mesh, size, explode=False
-        )
+        # Resolve requested part count (explicit arg > props.wizard_part_count > AUTO)
+        req_parts = target_parts
+        if req_parts is None and props is not None:
+            wpc = getattr(props, "wizard_part_count", "AUTO")
+            if wpc in ("2", "4", "6", "9"):
+                req_parts = int(wpc)
+
         mold_piece_names: List[str] = []
-        for idx, p_obj in enumerate(piece_objs, 1):
-            p_obj.name = f"EM_AutoMold_Part_{idx:02d}"
-            mold_piece_names.append(p_obj.name)
-        if master_obj is not None:
-            master_obj.name = f"EM_AutoMold_MasterPreview"
+        if req_parts == 9:
+            coll, piece_objs, master_obj = _build_9_piece_tiered_mold(
+                source, work_source, props, bmin, bmax, master_mesh, coll_name
+            )
+            mold_piece_names = [p.name for p in piece_objs]
+            decision_log.append(
+                "9 parçalı (3×3 Alt/Orta/Üst) katmanlı kalıp özel kalınlık/genişlik ayarlarıyla üretildi."
+            )
+        else:
+            if req_parts in (2, 4, 6):
+                chosen_cfg.target_parts = int(req_parts)
+            plan = variant_runner._build_cut_plan_for_config(chosen_cfg, bmin, bmax)
+            coll, piece_objs, master_obj, _vals = multi_part_engine.build_plan_into_collection(
+                work_source, props, plan, coll_name, master_mesh, cavity_mesh, size, explode=False
+            )
+            coll[utils.SOURCE] = source
+            for idx, p_obj in enumerate(piece_objs, 1):
+                p_obj.name = f"EM_AutoMold_Part_{idx:02d}"
+                mold_piece_names.append(p_obj.name)
+            if master_obj is not None:
+                master_obj.name = "EM_AutoMold_MasterPreview"
 
         # Rule 2: Detached islands >= 0.5mm get dedicated separate core/insert pieces
         core_objs: List[Any] = []
@@ -347,6 +543,19 @@ def auto_generate_mold(
 
         all_mold_pieces = list(piece_objs) + list(core_objs)
         piece_aabbs = [(p, *_aabb_world(p)) for p in all_mold_pieces]
+
+        # Global mold AABB for strict cutter clamping (prevents runaway viewport beams!)
+        mold_lo = Vector((
+            min(lo.x for _, lo, _ in piece_aabbs),
+            min(lo.y for _, lo, _ in piece_aabbs),
+            min(lo.z for _, lo, _ in piece_aabbs),
+        ))
+        mold_hi = Vector((
+            max(hi.x for _, _, hi in piece_aabbs),
+            max(hi.y for _, _, hi in piece_aabbs),
+            max(hi.z for _, _, hi in piece_aabbs),
+        ))
+        clamp_box = (mold_lo, mold_hi)
 
         if inject_fault == "after_step2":
             raise RuntimeError("INJECTED_FAULT_AFTER_STEP2")
@@ -365,6 +574,7 @@ def auto_generate_mold(
                 Vector(bspec.end),
                 radius_mm=max(float(bspec.hole_diameter) * 0.5, 1.5),
                 coll=coll,
+                clamp_aabb=clamp_box,
             )
             bolt_objs.append(b_obj)
 
@@ -375,7 +585,7 @@ def auto_generate_mold(
             for idx, (fx, fy) in enumerate(((0.15, 0.15), (0.85, 0.85)), 1):
                 p0 = Vector((m_lo.x + (m_hi.x - m_lo.x) * fx, m_lo.y + (m_hi.y - m_lo.y) * fy, m_lo.z - 2.0))
                 p1 = Vector((p0.x, p0.y, m_hi.z + 2.0))
-                bolt_objs.append(_create_cylinder_cutter(f"EM_Bolt_{idx:02d}", p0, p1, radius_mm=2.2, coll=coll))
+                bolt_objs.append(_create_cylinder_cutter(f"EM_Bolt_{idx:02d}", p0, p1, radius_mm=2.2, coll=coll, clamp_aabb=clamp_box))
 
         pin_objs: List[Any] = []
         axis_map = {'X': Vector((1, 0, 0)), 'Y': Vector((0, 1, 0)), 'Z': Vector((0, 0, 1))}
@@ -389,6 +599,7 @@ def auto_generate_mold(
                 k_loc + k_dir * half_len,
                 radius_mm=max(float(kspec.diameter) * 0.5, 1.5),
                 coll=coll,
+                clamp_aabb=clamp_box,
             )
             pin_objs.append(p_obj)
 
@@ -400,7 +611,7 @@ def auto_generate_mold(
             off = Vector((0.0, bbox_vec.y * 0.4 + margin_val * 0.5, 0.0)) if chosen_cfg.split_axis != 'Y' else Vector((bbox_vec.x * 0.4 + margin_val * 0.5, 0.0, 0.0))
             for idx, sign in enumerate((1.0, -1.0), 1):
                 loc = mid + off * sign
-                pin_objs.append(_create_cylinder_cutter(f"EM_Pin_{idx:02d}", loc - p_dir * 4.0, loc + p_dir * 4.0, radius_mm=2.5, coll=coll))
+                pin_objs.append(_create_cylinder_cutter(f"EM_Pin_{idx:02d}", loc - p_dir * 4.0, loc + p_dir * 4.0, radius_mm=2.5, coll=coll, clamp_aabb=clamp_box))
 
         # ------------------------------------------------------------------
         # Step 4/5: Pouring Channels (`EM_Pour_`) & Air Vents (`EM_Vent_`)
@@ -414,7 +625,7 @@ def auto_generate_mold(
         p_dir = Vector(p_rep.fill_direction).normalized() if p_rep.fill_direction.length > 1e-6 else Vector((0.0, 0.0, 1.0))
         p_len = max(margin_val + 6.0, 10.0)
         p_rad = max(float(p_rep.recommended_sprue_r_mm), float(p_rep.current_sprue_r_mm), 2.5)
-        pour_objs.append(_create_cylinder_cutter("EM_Pour_01", p_entry, p_entry + p_dir * p_len, radius_mm=p_rad, coll=coll))
+        pour_objs.append(_create_cylinder_cutter("EM_Pour_01", p_entry, p_entry + p_dir * p_len, radius_mm=p_rad, coll=coll, clamp_aabb=clamp_box))
 
         vent_objs: List[Any] = []
         for idx, vspec in enumerate(v_rep.vents, 1):
@@ -427,12 +638,13 @@ def auto_generate_mold(
                 v_end,
                 radius_mm=max(float(vspec.radius_mm), 0.75),
                 coll=coll,
+                clamp_aabb=clamp_box,
             ))
 
         if not vent_objs:
             bbox_vec = bmax - bmin
             top_pt = Vector(((bmin.x + bmax.x) * 0.5 + min(bbox_vec.x * 0.2, 5.0), (bmin.y + bmax.y) * 0.5, bmax.z))
-            vent_objs.append(_create_cylinder_cutter("EM_Vent_01", top_pt, top_pt + Vector((0.0, 0.0, margin_val + 4.0)), radius_mm=1.2, coll=coll))
+            vent_objs.append(_create_cylinder_cutter("EM_Vent_01", top_pt, top_pt + Vector((0.0, 0.0, margin_val + 4.0)), radius_mm=1.2, coll=coll, clamp_aabb=clamp_box))
 
         # Attach non-destructive BOOLEAN modifiers to intersecting mold pieces
         all_cutters = bolt_objs + pin_objs + pour_objs + vent_objs

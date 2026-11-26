@@ -499,6 +499,92 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
     )
 
     # --- Direct mold ---
+    simple_mode: bpy.props.BoolProperty(
+        name="Kolay Mod",
+        description="Sadece temel 3 adımlı Kalıp Sihirbazı arayüzünü göster (kapalıysa tüm gelişmiş mühendislik panelleri görünür)",
+        default=True,
+    )
+    wizard_cast_preset: bpy.props.EnumProperty(
+        name="Döküm Malzemesi",
+        description="Kalıba dökeceğiniz malzemeye göre duvar, kanal ve büzülme payını otomatik ayarlar",
+        items=[
+            ('SILICONE_TIN', "Kalay Silikon (OOMOO / RTV-2)", "Genel amaçlı RTV-2 / kalay kürlü silikon"),
+            ('SILICONE_PLATINUM', "Platin Silikon (Dragon Skin)", "Yüksek dayanımlı platin kürlü silikon (SLA uyarısı dahil)"),
+            ('RESIN_EPOXY', "Epoksi / Poliüretan Reçine", "Düşük viskoziteli döküm reçinesi"),
+            ('PLASTER_CONCRETE', "Alçı / Beton / Taş Tozu", "Geniş dolum kanallı ağır harç dökümü"),
+            ('WAX_SOAP', "Mum / Sabun", "Düşük basınçlı mum ve sabun dökümü"),
+        ],
+        default='SILICONE_TIN',
+    )
+    wizard_printer_profile: bpy.props.EnumProperty(
+        name="3D Yazıcı",
+        description="Yazıcı tablasına göre sığma kontrolü ve pim toleransı (0.15-0.30 mm) otomatik ayarlanır",
+        items=[
+            ('BAMBU_256', "Bambu Lab A1/P1S/X1C (256 mm)", "256×256×256 mm FDM tabla, 0.25 mm tolerans"),
+            ('PRUSA_MK4', "Prusa MK4 (250×210 mm)", "250×210×220 mm FDM tabla, 0.25 mm tolerans"),
+            ('ENDER_220', "Creality Ender 3 / K1 (220 mm)", "220×220×250 mm FDM tabla, 0.30 mm tolerans"),
+            ('SLA_RESIN', "SLA / MSLA Reçine (192×120 mm)", "192×120×200 mm SLA tabla, 0.15 mm tolerans"),
+            ('CUSTOM', "Özel Yazıcı", "Varsayılan 220×220×250 mm profil"),
+        ],
+        default='BAMBU_256',
+    )
+    wizard_part_count: bpy.props.EnumProperty(
+        name="Parça Sayısı",
+        description="Otomatik kalıp üretiminde hedef parça sayısı",
+        items=[
+            ('AUTO', "Otomatik", "Model analizine göre parça sayısını otomatik seç"),
+            ('2', "2 Parça", "Klasik 2 parçalı kalıp"),
+            ('4', "4 Parça (2×2)", "4 parçalı bölünmüş kalıp"),
+            ('6', "6 Parça (2×3)", "6 parçalı bölünmüş kalıp"),
+            ('9', "9 Parça (3×3 Alt/Orta/Üst)", "Alt, Orta ve Üst olarak 3 katman × 3 sütun = 9 parçalı kalıp"),
+        ],
+        default='AUTO',
+    )
+    tier_bottom_height_pct: bpy.props.FloatProperty(
+        name="Alt Yükseklik (%)",
+        description="9 parçalı kalıpta Alt katmanın dikey yükseklik oranı (%)",
+        default=33.3, min=10.0, max=80.0, subtype='PERCENTAGE',
+    )
+    tier_bottom_thickness_mm: bpy.props.FloatProperty(
+        name="Alt Kalınlık (mm)",
+        description="Alt bölgenin toplam Y kalınlığı (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=500.0, soft_max=150.0,
+    )
+    tier_bottom_width_mm: bpy.props.FloatProperty(
+        name="Alt Genişlik (mm)",
+        description="Alt bölgenin toplam X genişliği (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=1000.0, soft_max=300.0,
+    )
+    tier_middle_height_pct: bpy.props.FloatProperty(
+        name="Orta Yükseklik (%)",
+        description="9 parçalı kalıpta Orta katmanın dikey yükseklik oranı (%)",
+        default=33.4, min=10.0, max=80.0, subtype='PERCENTAGE',
+    )
+    tier_middle_thickness_mm: bpy.props.FloatProperty(
+        name="Orta Kalınlık (mm)",
+        description="Orta bölgenin toplam Y kalınlığı (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=500.0, soft_max=150.0,
+    )
+    tier_middle_width_mm: bpy.props.FloatProperty(
+        name="Orta Genişlik (mm)",
+        description="Orta bölgenin toplam X genişliği (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=1000.0, soft_max=300.0,
+    )
+    tier_top_height_pct: bpy.props.FloatProperty(
+        name="Üst Yükseklik (%)",
+        description="9 parçalı kalıpta Üst katmanın dikey yükseklik oranı (%)",
+        default=33.3, min=10.0, max=80.0, subtype='PERCENTAGE',
+    )
+    tier_top_thickness_mm: bpy.props.FloatProperty(
+        name="Üst Kalınlık (mm)",
+        description="Üst bölgenin toplam Y kalınlığı (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=500.0, soft_max=150.0,
+    )
+    tier_top_width_mm: bpy.props.FloatProperty(
+        name="Üst Genişlik (mm)",
+        description="Üst bölgenin toplam X genişliği (mm; 0 = otomatik model marjı)",
+        default=0.0, min=0.0, max=1000.0, soft_max=300.0,
+    )
     margin: bpy.props.FloatProperty(
         name="Block Margin",
         description="Thickness of mold material between the object's bounding box and the outside of the block",
@@ -958,6 +1044,9 @@ _SCENE_REPORT_PROPS = (
     "easymold_last_leak_report",
     "easymold_last_mech_suite_report",
     "easymold_last_export_gate",
+    "easymold_wizard_analysis",
+    "easymold_wizard_fit_summary",
+    "easymold_draft_heatmap_summary",
 )
 
 
