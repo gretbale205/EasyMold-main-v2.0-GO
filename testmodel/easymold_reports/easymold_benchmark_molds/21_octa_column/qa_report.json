@@ -1,0 +1,171 @@
+{
+  "record": {
+    "spec_id": "21_octa_column",
+    "cast_preset": "PLASTER_CONCRETE",
+    "printer_profile": "BAMBU_256",
+    "requested_parts": "2",
+    "actual_pieces": 2,
+    "gen_status": "PASS",
+    "qa_status": "WARNING",
+    "production_ready": true,
+    "fail_checks": [],
+    "warn_checks": [
+      "assembly_order"
+    ],
+    "bambu_a1": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 300.82,
+      "estimated_filament_g": 167.1,
+      "estimated_print_minutes": 292.5
+    },
+    "stl_count": 2,
+    "blend_saved": true,
+    "elapsed_sec": 0.383
+  },
+  "qa": {
+    "source_name": "OctaCol",
+    "collection_name": "EM_AutoMold_OctaCol",
+    "overall_status": "WARNING",
+    "production_ready": true,
+    "checks": [
+      {
+        "check_id": "main_volume",
+        "title_tr": "Ana Kalıp Hacmi",
+        "status": "PASS",
+        "detail_tr": "Toplam hacim=300816.2 mm³ (dış kutu=416160.0 mm³)"
+      },
+      {
+        "check_id": "piece_integrity",
+        "title_tr": "Kalıp Parçaları Bütünlüğü",
+        "status": "PASS",
+        "detail_tr": "2 parça sağlam."
+      },
+      {
+        "check_id": "product_cavity",
+        "title_tr": "Ürün Boşluğu",
+        "status": "PASS",
+        "detail_tr": "Ürün hacmi=114042.2 mm³, oyulmuş boşluk=115343.8 mm³"
+      },
+      {
+        "check_id": "piece_intersection",
+        "title_tr": "Parça Kesişim Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Çakışan kopya parça yok."
+      },
+      {
+        "check_id": "boolean_success",
+        "title_tr": "Boolean Kararlılığı",
+        "status": "PASS",
+        "detail_tr": "Taşan/ters dönmüş boolean bloğu yok."
+      },
+      {
+        "check_id": "manifold_check",
+        "title_tr": "Manifold / Su Geçirmezlik",
+        "status": "PASS",
+        "detail_tr": "Tüm parçalar %100 manifold (0 açık kenar)."
+      },
+      {
+        "check_id": "pin_matching",
+        "title_tr": "Hizalama Pimleri (Erkek/Dişi)",
+        "status": "PASS",
+        "detail_tr": "2 erkek + 2 dişi konik pim eşleşmiş."
+      },
+      {
+        "check_id": "bolts_functional",
+        "title_tr": "Sabitleme Cıvataları",
+        "status": "PASS",
+        "detail_tr": "4 adet ayrım eksenine dik cıvata yerleştirildi."
+      },
+      {
+        "check_id": "pour_continuous",
+        "title_tr": "Dolum Kanalı Bağlantısı",
+        "status": "PASS",
+        "detail_tr": "Dolum kanalı boşluk(Z=33.5) <-> dış yüzey(Z=47.0 >= 45.0)"
+      },
+      {
+        "check_id": "vents_open",
+        "title_tr": "Hava Kanalları Açıklığı",
+        "status": "PASS",
+        "detail_tr": "2 hava kanalı dışarıya açık."
+      },
+      {
+        "check_id": "wall_thickness",
+        "title_tr": "Minimum Duvar Kalınlığı",
+        "status": "PASS",
+        "detail_tr": "Minimum dış duvar marjı=10.00 mm"
+      },
+      {
+        "check_id": "demold_collision",
+        "title_tr": "Çıkarılabilirlik & Çarpışma",
+        "status": "PASS",
+        "detail_tr": "PASS: 2 GEÇTİ, 0 UYARI, 0 BAŞARISIZ | Ürün çıkarma: PASS"
+      },
+      {
+        "check_id": "printer_bed_fit",
+        "title_tr": "Bambu Lab A1 Baskı Uygunluğu",
+        "status": "PASS",
+        "detail_tr": "Tabla uygun=True | PETG ~167.1 g, ~292.5 dk"
+      },
+      {
+        "check_id": "assembly_order",
+        "title_tr": "Montaj & Söküm Sırası",
+        "status": "WARNING",
+        "detail_tr": "7 adım (WARNING, çarpışan=0): Söküm WARNING: 7 adım, 0 engelli/çarpışan"
+      }
+    ],
+    "bambu_a1_estimate": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 300.82,
+      "estimated_filament_g": 167.1,
+      "estimated_print_minutes": 292.5
+    },
+    "summary_tr": "Bağımsız 14-Nokta Kalıp QA [WARNING] (Üretime Hazır=True): 13 PASS, 1 WARNING, 0 FAIL | Bambu A1 (PETG): ~167.1 g / ~292.5 dk."
+  },
+  "gen": {
+    "source_name": "OctaCol",
+    "status": "PASS",
+    "collection_name": "EM_AutoMold_OctaCol",
+    "mold_piece_names": [
+      "EM_AutoMold_Part_01",
+      "EM_AutoMold_Part_02"
+    ],
+    "core_piece_names": [],
+    "bolt_objects": [
+      "EM_Bolt_01",
+      "EM_Bolt_02",
+      "EM_Bolt_03",
+      "EM_Bolt_04"
+    ],
+    "pin_objects": [
+      "EM_Pin_01_Male",
+      "EM_Pin_01_Socket",
+      "EM_Pin_02_Male",
+      "EM_Pin_02_Socket"
+    ],
+    "pour_objects": [
+      "EM_Pour_01",
+      "EM_Pour_Funnel_01"
+    ],
+    "vent_objects": [
+      "EM_Vent_01",
+      "EM_Vent_02"
+    ],
+    "welded_component_count": 0,
+    "separate_core_count": 0,
+    "post_weld_component_count": 1,
+    "piece_count": 2,
+    "decision_log": [
+      "2 çift asimetrik konik erkek/dişi hizalama pimi oluşturuldu (tolerans=0.25 mm).",
+      "OctaCol otomatik kalıp üretimi [PASS]: 2 ana kalıp parçası + 0 ayrı maça (toplam 2 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+    ],
+    "warnings": [],
+    "reasons": [],
+    "summary_tr": "OctaCol otomatik kalıp üretimi [PASS]: 2 ana kalıp parçası + 0 ayrı maça (toplam 2 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+  }
+}

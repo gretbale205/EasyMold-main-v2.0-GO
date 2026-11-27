@@ -14,12 +14,13 @@ from . import (advanced_topology_analyzer, animation_engine, auto_mold_orchestra
                clamping_analysis, collision_engine, cross_section_renderer, cut_optimizer,
                cutting_engine, demolding_engine, docs_generator, draft_heatmap_engine, error_reporter, export, export_gate,
                fastening_engine, feature_validation, hole_manager, i18n, leak_engine, manufacturing_bundle,
-               material_profiles, mechanical_safety_engine, model_analyzer, pouring_engine,
+               material_profiles, mechanical_safety_engine, model_analyzer, mold_benchmark_suite,
+               mold_qa_validator, mold_revision_engine, pouring_engine,
                preview, printability_engine, printer_profiles, project_history_engine, release_manager,
                report_data_collector, report_html_renderer, report_pdf_exporter, scoring_engine, screenshot_capture,
-               sealing_engine, stl_validation_engine, system_verification, utils,
+               sealing_engine, stl_validation_engine, symmetric_cut_engine, system_verification, utils,
                variant_generator, variant_report, variant_runner, vent_engine,
-               wall_thickness_engine)
+               wall_thickness_engine, wireframe_draft_engine)
 from .properties import EasyMoldProperties
 
 # Events that still reach the viewport while a mold is being built, so the user can look around.
@@ -921,10 +922,23 @@ class EASYMOLD_OT_anim_control(bpy.types.Operator):
             delta = step if self.action == 'STEP_NEXT' else -step
             nxt = max(scene.frame_start, min(scene.frame_end, scene.frame_current + delta))
             scene.frame_set(nxt)
-        elif self.action in ('EXPLODE', 'CLOSE') and source is not None:
-            if context.screen.is_animation_playing:
+        elif self.action in ('EXPLODE', 'CLOSE'):
+            if context.screen and context.screen.is_animation_playing:
                 bpy.ops.screen.animation_play()
-            animation_engine.set_exploded_view(source, explode=(self.action == 'EXPLODE'))
+            want_explode = (self.action == 'EXPLODE')
+            try:
+                if source is not None and utils.find_result(source) is not None and not utils.find_result(source).name.startswith("EM_AutoMold_"):
+                    animation_engine.set_exploded_view(source, explode=want_explode)
+                else:
+                    res = auto_mold_orchestrator.toggle_automold_explode(
+                        source=source, context=context, explode=want_explode
+                    )
+                    self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+            except Exception:
+                res = auto_mold_orchestrator.toggle_automold_explode(
+                    source=source, context=context, explode=want_explode
+                )
+                self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
         elif self.action == 'CLEAR':
             if context.screen and context.screen.is_animation_playing:
                 bpy.ops.screen.animation_play()
@@ -1760,6 +1774,7 @@ class EASYMOLD_OT_auto_generate_mold(bpy.types.Operator):
                 source,
                 context=context,
                 semantic_report=sem,
+                bake_hardware=True,
                 progress_callback=_on_progress,
             )
         finally:
@@ -1885,7 +1900,7 @@ class EASYMOLD_OT_wizard_analyze(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     def execute(self, context):
-        source = utils.resolve_source(context.active_object)
+        source = auto_mold_orchestrator.resolve_real_source(context)
         if source is None:
             self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
             return {'CANCELLED'}
@@ -1920,7 +1935,7 @@ class EASYMOLD_OT_draft_heatmap(bpy.types.Operator):
     pull_axis: bpy.props.StringProperty(default="Z")
 
     def execute(self, context):
-        source = utils.resolve_source(context.active_object)
+        source = auto_mold_orchestrator.resolve_real_source(context)
         if source is None:
             self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
             return {'CANCELLED'}
@@ -1942,8 +1957,10 @@ class EASYMOLD_OT_wizard_explode_toggle(bpy.types.Operator):
     explode: bpy.props.BoolProperty(default=True)
 
     def execute(self, context):
-        source = utils.resolve_source(context.active_object)
-        res = auto_mold_orchestrator.toggle_automold_explode(source, explode=bool(self.explode))
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = auto_mold_orchestrator.toggle_automold_explode(
+            source=source, context=context, explode=bool(self.explode)
+        )
         level = 'INFO' if res["ok"] else 'WARNING'
         self.report({level}, res["summary_tr"])
         return {'FINISHED'}
@@ -1961,6 +1978,238 @@ class EASYMOLD_OT_create_fit_test_plate(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class EASYMOLD_OT_generate_benchmark_molds(bpy.types.Operator):
+    bl_idname = "object.easymold_generate_benchmark_molds"
+    bl_label = "25 Farklı Test Kalıbı Üret & Kaydet"
+    bl_description = "25 farklı geometride test kalıbı üretir, her biri için 14-nokta QA çalıştırır ve ayrı klasörlere (.blend + STL + JSON) kaydeder"
+    bl_options = {'REGISTER'}
+
+    count: bpy.props.IntProperty(name="Kalıp Sayısı", default=25, min=1, max=25)
+    save_blend: bpy.props.BoolProperty(name=".blend Kaydet", default=True)
+    export_stl: bpy.props.BoolProperty(name="STL Dışa Aktar", default=True)
+
+    def execute(self, context):
+        out_dir = os.path.join(_resolve_report_dir(context.scene), "easymold_benchmark_molds")
+        summary = mold_benchmark_suite.run_benchmark_suite(
+            output_dir=out_dir,
+            count=int(self.count),
+            save_blend=bool(self.save_blend),
+            export_stl=bool(self.export_stl),
+        )
+        msg = (
+            f"Test Kalıp Paketi Tamamlandı: {summary['production_ready_count']}/{summary['total_models']} "
+            f"üretime hazır ({summary['total_elapsed_sec']} s) -> {summary['output_dir']}"
+        )
+        level = 'INFO' if summary['fail_count'] == 0 else 'WARNING'
+        self.report({level}, msg)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_create_draft(bpy.types.Operator):
+    bl_idname = "object.easymold_create_draft"
+    bl_label = "Kalıp Taslağı Oluştur"
+    bl_description = "Hafif tel kafes kalıp taslağı oluştur (Aşama A — ağır Boolean yapmadan önizleme)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = wireframe_draft_engine.create_mold_draft_wireframe(source, context=context)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_confirm_build_mold(bpy.types.Operator):
+    bl_idname = "object.easymold_confirm_build_mold"
+    bl_label = "Kalıbı Oluştur"
+    bl_description = "Taslağı onayla ve gerçek kalıp geometrisini (baked pim/cıvata/kanallarla) oluştur (Aşama B)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            self.report({'WARNING'}, "Önce bir 3D mesh seçin.")
+            return {'CANCELLED'}
+        res = wireframe_draft_engine.confirm_draft_and_build_mold(source, context=context)
+        context.scene.easymold_wizard_short_status = res.summary_tr
+        vset = getattr(context.scene, "easymold_variant_settings", None)
+        if vset is not None:
+            vset.auto_mold_last_report = res.summary_tr
+        self.report({'INFO' if res.status in ('PASS', 'WARNING') else 'ERROR'}, res.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_add_symmetric_cut(bpy.types.Operator):
+    bl_idname = "object.easymold_add_symmetric_cut"
+    bl_label = "Simetrik Kesim Ekle"
+    bl_description = "Bağımsız simetrik çapraz kesim düzlemi ekle (3-4 adet eklenebilir)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    axis: bpy.props.EnumProperty(items=[('X', "X", ""), ('Y', "Y", ""), ('Z', "Z", "")], default='X')
+    angle_deg: bpy.props.FloatProperty(name="Açı", default=35.0, min=-85.0, max=85.0)
+    symmetric: bpy.props.BoolProperty(name="Simetrik", default=True)
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = symmetric_cut_engine.add_cut_tool(
+            source, axis=self.axis, angle_deg=self.angle_deg, symmetric=self.symmetric, context=context
+        )
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_apply_symmetric_cuts(bpy.types.Operator):
+    bl_idname = "object.easymold_apply_symmetric_cuts"
+    bl_label = "Kesimleri Uygula"
+    bl_description = "Eklenen tüm simetrik kesim düzlemlerini mevcut kalıp parçalarına uygula (V1->V2 yedekli)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = symmetric_cut_engine.apply_cut_tools_to_mold(context=context, source=source, remove_tools_after=False)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_simulate_top3_candidates(bpy.types.Operator):
+    bl_idname = "object.easymold_simulate_top3_candidates"
+    bl_label = "Kalıbı Simüle Et (25->En İyi 3)"
+    bl_description = "25 kalıp adayını hafif analizle değerlendir ve yalnızca en iyi 3 stratejiyi gerçek geometriyle simüle et"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = mold_benchmark_suite.build_top_3_candidates(source, context=context)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_auto_revise_mold(bpy.types.Operator):
+    bl_idname = "object.easymold_auto_revise_mold"
+    bl_label = "Otomatik Revize Et"
+    bl_description = "Mevcut kalıbı analiz et, V1 yedeğini sakla ve somut revizyonları otomatik uygula"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = mold_revision_engine.auto_revise_mold(context=context, source=source, confirm=True)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_auto_repair_mold(bpy.types.Operator):
+    bl_idname = "object.easymold_auto_repair_mold"
+    bl_label = "Kalıbı Onar"
+    bl_description = "Yedek alarak açık kenar, ters normal ve bozuk mesh yüzeylerini otomatik onar"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = mold_revision_engine.auto_repair_mold(context=context, source=source)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_usability_test(bpy.types.Operator):
+    bl_idname = "object.easymold_usability_test"
+    bl_label = "Kullanılabilirlik Testi"
+    bl_description = "Mevcut kalıp üzerinde 14-nokta bağımsız çıkarılabilirlik, pim, sızdırmazlık ve baskı testi çalıştır"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if coll is not None and source is None:
+            sname = str(coll.get("easymold_source_name", ""))
+            source = bpy.data.objects.get(sname) if sname else None
+        qa = mold_qa_validator.run_independent_mold_qa(source, coll, context.scene.easymold_props)
+        recs = mold_revision_engine.generate_actionable_recommendations(source, qa)
+        context.scene.easymold_wizard_short_status = qa.summary_tr
+        context.scene.easymold_wizard_short_advice = recs[0].action_tr if recs else "Sorun yok — üretime hazır."
+        level = 'INFO' if qa.production_ready else 'WARNING'
+        self.report({level}, qa.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_restore_mold_version(bpy.types.Operator):
+    bl_idname = "object.easymold_restore_mold_version"
+    bl_label = "Önceki Sürüme Dön"
+    bl_description = "Bir önceki kaydedilmiş kalıp sürümüne (V1/V2...) geri dön"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    version_num: bpy.props.IntProperty(name="Sürüm", default=1, min=1)
+
+    def execute(self, context):
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context)
+        res = mold_revision_engine.restore_mold_version(coll, self.version_num)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_draft_add_axis_cut(bpy.types.Operator):
+    bl_idname = "object.easymold_draft_add_axis_cut"
+    bl_label = "Canlı Eksen Kesimi"
+    bl_description = "Taslakta veya mevcut kalıpta anlık olarak X, Y veya Z ekseninde kesim ekle/uygula"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    axis: bpy.props.EnumProperty(items=[('X', "X", ""), ('Y', "Y", ""), ('Z', "Z", "")], default='X')
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = wireframe_draft_engine.add_live_draft_cut(axis=self.axis, source=source, context=context)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_print_layout(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_print_layout"
+    bl_label = "Yatay Baskı Düzeni"
+    bl_description = "Tüm kalıp parçalarını 3D baskı için Z=0 düzleminde yatay sırayla diz veya kapalı montaj konumuna geri al"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    arrange: bpy.props.BoolProperty(name="Yatay Diz", default=True)
+    gap_mm: bpy.props.FloatProperty(name="Boşluk (mm)", default=8.0, min=2.0, max=50.0)
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = auto_mold_orchestrator.arrange_automold_print_bed(
+            context=context, source=source, arrange=bool(self.arrange), gap_mm=float(self.gap_mm)
+        )
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_wizard_animation(bpy.types.Operator):
+    bl_idname = "object.easymold_wizard_animation"
+    bl_label = "Kurulum / Ayırma Animasyonu"
+    bl_description = "Aktif kalıp parçaları için patlatma ve birleştirme (Kurulum/Ayırma) animasyon kareleri oluştur"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(
+        items=[
+            ('CYCLE', "Tam Döngü (Ayır & Kur)", ""),
+            ('DISASSEMBLY', "Ayırma (Patlat)", ""),
+            ('ASSEMBLY', "Kurulum (Birleştir)", ""),
+        ],
+        default='CYCLE',
+    )
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = auto_mold_orchestrator.build_automold_animation(context=context, source=source, mode=self.mode)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
 class EASYMOLD_OT_wizard_generate(bpy.types.Operator):
     bl_idname = "object.easymold_wizard_generate"
     bl_label = "2. Kalıbı Otomatik Üret"
@@ -1968,7 +2217,7 @@ class EASYMOLD_OT_wizard_generate(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        source = utils.resolve_source(context.active_object)
+        source = auto_mold_orchestrator.resolve_real_source(context)
         if source is None:
             self.report({'WARNING'}, "Lütfen önce bir 3D mesh modeli seçin.")
             return {'CANCELLED'}
@@ -1999,6 +2248,7 @@ class EASYMOLD_OT_wizard_generate(bpy.types.Operator):
                 source,
                 context=context,
                 semantic_report=sem,
+                bake_hardware=True,
                 progress_callback=_on_progress,
             )
         finally:
@@ -2041,7 +2291,7 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     def execute(self, context):
-        source = utils.resolve_source(context.active_object)
+        source = auto_mold_orchestrator.resolve_real_source(context)
         if source is None:
             self.report({'WARNING'}, "Dışa aktarmak için önce kaynak modeli seçin.")
             return {'CANCELLED'}
@@ -2145,6 +2395,19 @@ classes = (
     EASYMOLD_OT_draft_heatmap,
     EASYMOLD_OT_wizard_explode_toggle,
     EASYMOLD_OT_create_fit_test_plate,
+    EASYMOLD_OT_generate_benchmark_molds,
+    EASYMOLD_OT_create_draft,
+    EASYMOLD_OT_confirm_build_mold,
+    EASYMOLD_OT_add_symmetric_cut,
+    EASYMOLD_OT_apply_symmetric_cuts,
+    EASYMOLD_OT_simulate_top3_candidates,
+    EASYMOLD_OT_auto_revise_mold,
+    EASYMOLD_OT_auto_repair_mold,
+    EASYMOLD_OT_usability_test,
+    EASYMOLD_OT_restore_mold_version,
+    EASYMOLD_OT_draft_add_axis_cut,
+    EASYMOLD_OT_wizard_print_layout,
+    EASYMOLD_OT_wizard_animation,
     EASYMOLD_OT_wizard_generate,
     EASYMOLD_OT_wizard_export,
     EASYMOLD_OT_add_cut_plane,

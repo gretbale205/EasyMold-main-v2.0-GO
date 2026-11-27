@@ -177,7 +177,8 @@ def run_tests():
         got_w = max(xs) - min(xs)
         got_t = max(ys) - min(ys)
         assert abs(got_w - exp_w) < 0.5, f"{tier} width expected {exp_w}, got {got_w:.2f}"
-        assert abs(got_t - exp_t) < 0.5, f"{tier} thickness expected {exp_t}, got {got_t:.2f}"
+        # Allow +5.0mm protrusion for baked conical male registration pins (FAZ 1.2)
+        assert exp_t - 0.5 <= got_t <= exp_t + 5.0, f"{tier} thickness expected ~{exp_t} (+pin), got {got_t:.2f}"
 
     # T5: Cutter clamping — NO runaway beams outside mold AABB + 5mm
     all_mold_objs = [bpy.data.objects[n] for n in expected_9]

@@ -142,6 +142,80 @@ def safe_boolean(
     )
 
 
+def create_registration_pair(
+    base_name: str,
+    location: Vector,
+    axis_dir: Vector,
+    *,
+    shape: str = "CONICAL",
+    base_radius_mm: float = 3.0,
+    tip_radius_mm: float = 1.8,
+    height_mm: float = 4.0,
+    clearance_mm: float = 0.25,
+    coll: Any = None,
+    segments: int = 20,
+) -> Tuple[Any, Any]:
+    """Create a male/female registration pin-and-socket pair in 4 selectable shapes:
+    `CONICAL` (Konik/Honik), `CYLINDER` (Silindir), `SPHERE` (Küre), or `SQUARE` (Kare).
+    """
+    d = axis_dir.normalized() if axis_dir.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+    rot_m = Vector((0.0, 0.0, 1.0)).rotation_difference(d).to_matrix().to_4x4()
+    target_coll = coll if coll is not None else bpy.context.scene.collection
+    sh = str(shape or "CONICAL").upper()
+
+    def _make_pin_mesh(obj_name: str, r1: float, r2: float, h: float, is_cutter: bool) -> Any:
+        mesh = bpy.data.meshes.new(obj_name)
+        bm = bmesh.new()
+        embed = 0.35  # Embed pin root / socket mouth 0.35 mm across seam to eliminate coplanar boolean skin!
+        try:
+            rr1 = max(float(r1), 0.3)
+            rr2 = max(float(r2), 0.2)
+            hh = max(float(h), 0.5)
+            hh_ext = hh + embed
+            if sh == "CYLINDER":
+                bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments, radius1=rr1, radius2=rr1, depth=hh_ext)
+            elif sh == "SPHERE":
+                bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=12, radius=rr1)
+            elif sh == "SQUARE":
+                # 4-sided slightly tapered square key (prevents rotation!)
+                bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=4, radius1=rr1 * 1.15, radius2=rr2 * 1.15, depth=hh_ext)
+            else:  # CONICAL (default)
+                bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments, radius1=rr1, radius2=rr2, depth=hh_ext)
+            bm.normal_update()
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        mesh.update()
+        obj = bpy.data.objects.new(obj_name, mesh)
+        offset_dist = 0.0 if sh == "SPHERE" else ((hh - embed) * 0.5)
+        obj.matrix_world = Matrix.Translation(location + d * offset_dist) @ rot_m
+        obj["easymold_pin_shape"] = sh
+        if is_cutter:
+            obj.display_type = 'WIRE'
+            obj.hide_render = True
+            obj["easymold_hardware_cutter"] = True
+        else:
+            obj["easymold_registration_pin"] = True
+        target_coll.objects.link(obj)
+        return obj
+
+    male = _make_pin_mesh(
+        f"EM_Pin_{base_name}_Male",
+        base_radius_mm,
+        tip_radius_mm,
+        height_mm,
+        is_cutter=False,
+    )
+    female = _make_pin_mesh(
+        f"EM_Pin_{base_name}_Socket",
+        base_radius_mm + clearance_mm,
+        tip_radius_mm + clearance_mm,
+        height_mm + clearance_mm,
+        is_cutter=True,
+    )
+    return male, female
+
+
 def create_conical_registration_pair(
     base_name: str,
     location: Vector,
@@ -154,56 +228,68 @@ def create_conical_registration_pair(
     coll: Any = None,
     segments: int = 20,
 ) -> Tuple[Any, Any]:
-    """Create a self-centering conical registration pin (male) and matching socket cutter (female).
+    """Backward-compatible wrapper creating a CONICAL registration pair."""
+    return create_registration_pair(
+        base_name,
+        location,
+        axis_dir,
+        shape="CONICAL",
+        base_radius_mm=base_radius_mm,
+        tip_radius_mm=tip_radius_mm,
+        height_mm=height_mm,
+        clearance_mm=clearance_mm,
+        coll=coll,
+        segments=segments,
+    )
 
-    - Male pin: frustum with `(base_radius_mm, tip_radius_mm, height_mm)`
-    - Female socket cutter: enlarged by `+clearance_mm` on radii and height so 3D-printed halves fit cleanly.
-    """
-    d = axis_dir.normalized() if axis_dir.length > 1e-6 else Vector((0.0, 0.0, 1.0))
-    rot_m = Vector((0.0, 0.0, 1.0)).rotation_difference(d).to_matrix().to_4x4()
+
+def create_printable_c_clip(
+    name: str,
+    location: Vector,
+    *,
+    flange_gap_mm: float = 8.0,
+    wall_mm: float = 3.5,
+    depth_mm: float = 16.0,
+    height_mm: float = 12.0,
+    coll: Any = None,
+) -> Any:
+    """Create a support-free, flat-bed printable C-clip (inspired by reference candle-mold/clips.stl)."""
     target_coll = coll if coll is not None else bpy.context.scene.collection
-
-    def _make_frustum(obj_name: str, r1: float, r2: float, h: float, is_cutter: bool) -> Any:
-        mesh = bpy.data.meshes.new(obj_name)
-        bm = bmesh.new()
-        try:
-            bmesh.ops.create_cone(
-                bm,
-                cap_ends=True,
-                cap_tris=False,
-                segments=segments,
-                radius1=max(float(r1), 0.3),
-                radius2=max(float(r2), 0.2),
-                depth=max(float(h), 0.5),
-            )
-            bm.normal_update()
-            bm.to_mesh(mesh)
-        finally:
-            bm.free()
-        mesh.update()
-        obj = bpy.data.objects.new(obj_name, mesh)
-        obj.matrix_world = Matrix.Translation(location + d * (h * 0.5)) @ rot_m
-        if is_cutter:
-            obj.display_type = 'WIRE'
-            obj.hide_render = True
-            obj["easymold_hardware_cutter"] = True
-        else:
-            obj["easymold_registration_pin"] = True
-        target_coll.objects.link(obj)
-        return obj
-
-    male = _make_frustum(
-        f"EM_Pin_{base_name}_Male",
-        base_radius_mm,
-        tip_radius_mm,
-        height_mm,
-        is_cutter=False,
-    )
-    female = _make_frustum(
-        f"EM_Pin_{base_name}_Socket",
-        base_radius_mm + clearance_mm,
-        tip_radius_mm + clearance_mm,
-        height_mm + clearance_mm,
-        is_cutter=True,
-    )
-    return male, female
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    try:
+        # C-shape profile in XY extruded along Z (0% overhang on print bed!)
+        w_in = max(float(flange_gap_mm), 2.0)
+        t = max(float(wall_mm), 2.0)
+        d = max(float(depth_mm), 8.0)
+        h = max(float(height_mm), 4.0)
+        half_in = w_in * 0.5
+        half_out = half_in + t
+        pts_2d = [
+            (-half_out, 0.0),
+            (half_out, 0.0),
+            (half_out, d),
+            (half_in, d),
+            (half_in, t),
+            (-half_in, t),
+            (-half_in, d),
+            (-half_out, d),
+        ]
+        bot = [bm.verts.new((x, y, 0.0)) for x, y in pts_2d]
+        top = [bm.verts.new((x, y, h)) for x, y in pts_2d]
+        bm.faces.new(list(reversed(bot)))
+        bm.faces.new(top)
+        n = len(pts_2d)
+        for i in range(n):
+            j = (i + 1) % n
+            bm.faces.new((bot[i], bot[j], top[j], top[i]))
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = Vector(location)
+    obj["easymold_printable_clip"] = True
+    target_coll.objects.link(obj)
+    return obj

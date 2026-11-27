@@ -3,7 +3,7 @@
 
 import textwrap
 import bpy
-from . import (animation_engine, cut_optimizer, demolding_engine, export, export_gate,
+from . import (animation_engine, auto_mold_orchestrator, cut_optimizer, demolding_engine, export, export_gate,
                fastening_engine, i18n, material_profiles, mechanical_safety_engine, operators,
                pouring_engine, preview, utils, variant_report, vent_engine, wall_thickness_engine)
 from .i18n import tr, trf
@@ -70,79 +70,112 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
             layout.label(text=tr("Press Esc to cancel"), icon='CANCEL')
             return
 
-        source = utils.resolve_source(context.active_object)
+        source = auto_mold_orchestrator.resolve_real_source(context)
         if source is None:
             layout.label(text="Başlamak için bir 3D mesh seçin", icon='INFO')
         else:
             layout.label(text=f"Seçili Model: {source.name}", icon='MESH_DATA')
 
-        # Quick Material & Printer Selectors (Wizard 2.0 - Stage 13C)
+        # Quick Material, Printer, Part Count & Pin Shape (Clean & Compact Easy Mode — FAZ 7 + Stage 16/17)
         pbox = layout.box()
         pbox.prop(props, "wizard_cast_preset", text="Döküm")
         pbox.prop(props, "wizard_printer_profile", text="Yazıcı")
-
-        # Step 1: Analyze
-        b1 = layout.box()
-        r1 = b1.row()
-        r1.scale_y = 1.4
-        r1.operator("object.easymold_wizard_analyze", text="1. Modeli Analiz Et", icon='VIEWZOOM')
-        wiz_summary = getattr(scene, "easymold_wizard_analysis", "")
-        if wiz_summary:
-            _wrap_label(b1, wiz_summary, icon='INFO', width=36)
-        fit_summary = getattr(scene, "easymold_wizard_fit_summary", "")
-        if fit_summary:
-            fbox = b1.box()
-            fbox.alert = ("UYARI" in fit_summary or "aşıyor" in fit_summary)
-            _wrap_label(fbox, fit_summary, icon='ERROR' if fbox.alert else 'CHECKMARK', width=36)
-
-        # Step 2: Auto Generate
-        b2 = layout.box()
-        b2.prop(props, "wizard_part_count", text="Parça Sayısı")
+        pbox.prop(props, "wizard_part_count", text="Parça")
+        if props.wizard_part_count == 'CUSTOM_XYZ':
+            r_grid = pbox.row(align=True)
+            r_grid.prop(props, "draft_parts_x", text="X")
+            r_grid.prop(props, "draft_parts_y", text="Y")
+            r_grid.prop(props, "draft_parts_z", text="Z")
+            tot_xyz = int(props.draft_parts_x) * int(props.draft_parts_y) * int(props.draft_parts_z)
+            pbox.label(text=f"Izgara: {props.draft_parts_x}×{props.draft_parts_y}×{props.draft_parts_z} = {tot_xyz} parça", icon='MESH_GRID')
+        pbox.prop(props, "pin_shape", text="Pim Şekli")
+        # Stage 21: Fastener/Vent Diameters + Sealing + Exterior Assembly Marks in Easy Mode!
+        r_dia = pbox.row(align=True)
+        r_dia.prop(props, "bolt_diameter", text="Cıvata Ø")
+        r_dia.prop(props, "pin_diameter_mm", text="Pim Ø")
+        r_dia.prop(props, "vent_diameter_mm", text="Hava Ø")
+        pbox.prop(props, "sealing_type", text="Sızdırmazlık")
+        if props.sealing_type != 'NONE':
+            r_sl = pbox.row(align=True)
+            r_sl.prop(props, "sealing_width", text="Genişlik")
+            r_sl.prop(props, "sealing_depth", text="Derinlik")
+        pbox.prop(props, "outer_mark_style", text="Dış İşaret")
+        if props.outer_mark_style != 'NONE':
+            r_mk = pbox.row(align=True)
+            r_mk.prop(props, "outer_mark_depth_mm", text="Derinlik")
+            r_mk.prop(props, "outer_mark_size_mm", text="Boyut")
         if props.wizard_part_count == '9':
-            tbox = b2.box()
-            tbox.label(text="Alt / Orta / Üst Kalınlık & Genişlik (mm)", icon='MESH_GRID')
-            # Üst
-            tu = tbox.column(align=True)
-            tu.label(text="Üst Katman:")
-            ru = tu.row(align=True)
-            ru.prop(props, "tier_top_width_mm", text="Genişlik")
-            ru.prop(props, "tier_top_thickness_mm", text="Kalınlık")
-            tu.prop(props, "tier_top_height_pct", text="Yükseklik %")
-            # Orta
-            tm = tbox.column(align=True)
-            tm.label(text="Orta Katman:")
-            rm = tm.row(align=True)
-            rm.prop(props, "tier_middle_width_mm", text="Genişlik")
-            rm.prop(props, "tier_middle_thickness_mm", text="Kalınlık")
-            tm.prop(props, "tier_middle_height_pct", text="Yükseklik %")
-            # Alt
-            tb = tbox.column(align=True)
-            tb.label(text="Alt Katman:")
-            rb = tb.row(align=True)
-            rb.prop(props, "tier_bottom_width_mm", text="Genişlik")
-            rb.prop(props, "tier_bottom_thickness_mm", text="Kalınlık")
-            tb.prop(props, "tier_bottom_height_pct", text="Yükseklik %")
-        r2 = b2.row()
-        r2.scale_y = 1.5
-        r2.operator("object.easymold_wizard_generate", text="2. Kalıbı Otomatik Üret", icon='MOD_BUILD')
-        if vset is not None and vset.auto_mold_last_report:
-            _wrap_label(b2, vset.auto_mold_last_report, icon='CHECKMARK', width=36)
+            tbox = pbox.box()
+            for lbl, w_p, t_p, h_p in (
+                ("Üst", "tier_top_width_mm", "tier_top_thickness_mm", "tier_top_height_pct"),
+                ("Orta", "tier_middle_width_mm", "tier_middle_thickness_mm", "tier_middle_height_pct"),
+                ("Alt", "tier_bottom_width_mm", "tier_bottom_thickness_mm", "tier_bottom_height_pct"),
+            ):
+                r = tbox.row(align=True)
+                r.label(text=lbl)
+                r.prop(props, w_p, text="G")
+                r.prop(props, t_p, text="K")
+                r.prop(props, h_p, text="%")
 
-        # Quick Viewport Controls (Explode / Assemble / Heatmap)
-        vrow = b2.row(align=True)
-        vrow.operator("object.easymold_wizard_explode_toggle", text="Patlat", icon='MOD_EXPLODE').explode = True
-        vrow.operator("object.easymold_wizard_explode_toggle", text="Kapat", icon='SNAP_ON').explode = False
-        vrow.operator("object.easymold_draft_heatmap", text="Isı Haritası", icon='COLOR')
-        hm_summary = getattr(scene, "easymold_draft_heatmap_summary", "")
-        if hm_summary:
-            _wrap_label(b2, hm_summary, icon='INFO', width=36)
+        # Main Action Buttons (Zero Long Explanations!)
+        col = layout.column(align=True)
+        col.scale_y = 1.25
+        col.operator("object.easymold_wizard_analyze", text="1. Modeli Analiz Et", icon='VIEWZOOM')
+        col.operator("object.easymold_create_draft", text="2. Kalıp Taslağı Oluştur", icon='SHADING_WIRE')
 
-        # Step 3: Export
+        # Instant Live X / Y / Z Cut Row inside Draft/Mold workflow
+        r_xyz = layout.row(align=True)
+        r_xyz.operator("object.easymold_draft_add_axis_cut", text="+X Kes", icon='AXIS_SIDE').axis = 'X'
+        r_xyz.operator("object.easymold_draft_add_axis_cut", text="+Y Kes", icon='AXIS_FRONT').axis = 'Y'
+        r_xyz.operator("object.easymold_draft_add_axis_cut", text="+Z Kes", icon='AXIS_TOP').axis = 'Z'
+
+        r_build = layout.row()
+        r_build.scale_y = 1.3
+        r_build.operator("object.easymold_confirm_build_mold", text="3. Kalıbı Oluştur", icon='MOD_BUILD')
+
+        r_rev = layout.row(align=True)
+        r_rev.scale_y = 1.15
+        r_rev.operator("object.easymold_auto_revise_mold", text="Otomatik Revize Et", icon='FILE_REFRESH')
+        r_rev.operator("object.easymold_auto_repair_mold", text="Kalıbı Onar", icon='TOOL_SETTINGS')
+
+        r_cut = layout.row(align=True)
+        r_cut.operator("object.easymold_add_symmetric_cut", text="Simetrik Kesim", icon='MOD_MIRROR')
+        r_cut.operator("object.easymold_apply_symmetric_cuts", text="Kesimleri Uygula", icon='CHECKMARK')
+
+        r_sim = layout.row(align=True)
+        r_sim.operator("object.easymold_simulate_top3_candidates", text="Kalıbı Simüle Et (25->3)", icon='PLAY')
+        r_sim.operator("object.easymold_usability_test", text="Test Et", icon='CHECKBOX_HLT')
+
+        r_exp = layout.row(align=True)
+        r_exp.operator("object.easymold_wizard_explode_toggle", text="Patlat", icon='MOD_EXPLODE').explode = True
+        r_exp.operator("object.easymold_wizard_explode_toggle", text="Birleştir", icon='SNAP_ON').explode = False
+        r_exp.operator("object.easymold_draft_heatmap", text="Isı", icon='COLOR')
+
+        r_bed = layout.row(align=True)
+        r_bed.operator("object.easymold_wizard_print_layout", text="Yatay Diz (Baskı)", icon='MESH_GRID').arrange = True
+        r_bed.operator("object.easymold_wizard_print_layout", text="Montaja Dön", icon='LOOP_BACK').arrange = False
+
+        r_anim = layout.row(align=True)
+        r_anim.scale_y = 1.15
+        r_anim.operator("object.easymold_wizard_animation", text="Kurulum / Ayırma Animasyonu", icon='ACTION').mode = 'CYCLE'
+
+        # Export Row
         b3 = layout.box()
         b3.row().prop(props, "export_format", expand=True)
         r3 = b3.row()
-        r3.scale_y = 1.4
-        r3.operator("object.easymold_wizard_export", text="3. Dışa Aktar", icon='EXPORT')
+        r3.scale_y = 1.25
+        r3.operator("object.easymold_wizard_export", text="Dışa Aktar", icon='EXPORT')
+
+        # Compact Status & Short Advice Indicator
+        short_st = getattr(scene, "easymold_wizard_short_status", "")
+        short_adv = getattr(scene, "easymold_wizard_short_advice", "")
+        if short_st:
+            sbox = layout.box()
+            sbox.alert = ("FAIL" in short_st or "Hata" in short_st)
+            _wrap_label(sbox, short_st[:160], icon='ERROR' if sbox.alert else 'INFO', width=36)
+        if short_adv:
+            abox = layout.box()
+            _wrap_label(abox, f"Öneri: {short_adv[:120]}", icon='LIGHT', width=36)
 
         # Inline Error Reporter actions if wizard encountered an error
         if vset is not None and vset.last_error_report_text:
@@ -624,6 +657,8 @@ class VIEW3D_PT_easymold_parts(_SubPanel, bpy.types.Panel):
         if props.use_keys:
             box.row().prop(props, "key_shape", expand=True)
             col = box.column(align=True)
+            col.prop(props, "pin_diameter_mm", text="Hizalama Pimi Çapı (mm)")
+            col.prop(props, "vent_diameter_mm", text="Hava Deliği Çapı (mm)")
             col.prop(props, "key_radius", text=tr("Key Radius"))
             col.prop(props, "key_tolerance", text=tr("Key Tolerance"))
 
@@ -659,6 +694,13 @@ class VIEW3D_PT_easymold_sealing(_SubPanel, bpy.types.Panel):
             col = box.column(align=True)
             col.prop(props, "pry_slot_width", text=tr("Pry Slot Width"))
             col.prop(props, "pry_slot_depth", text=tr("Pry Slot Depth"))
+
+        mbox = layout.box()
+        mbox.prop(props, "outer_mark_style", text="Dış Yüzey İşareti")
+        if props.outer_mark_style != 'NONE':
+            mcol = mbox.column(align=True)
+            mcol.prop(props, "outer_mark_depth_mm", text="İşaret Derinliği (mm)")
+            mcol.prop(props, "outer_mark_size_mm", text="İşaret Boyutu (mm)")
 
 
 class VIEW3D_PT_easymold_pouring(_SubPanel, bpy.types.Panel):
@@ -1370,6 +1412,10 @@ class VIEW3D_PT_easymold_semantic(_SubPanel, bpy.types.Panel):
         arow = layout.row(align=True)
         arow.operator("object.easymold_draft_heatmap", text="Draft / Undercut Haritası", icon='COLOR')
         arow.operator("object.easymold_create_fit_test_plate", text="Tolerans Test Plakası", icon='MOD_BUILD')
+
+        brow_bench = layout.row()
+        brow_bench.scale_y = 1.2
+        brow_bench.operator("object.easymold_generate_benchmark_molds", text="25 Farklı Test Kalıbı Üret & Kaydet", icon='COLLECTION_NEW')
 
         if vset is not None and vset.semantic_analysis_summary:
             sbox = layout.box()

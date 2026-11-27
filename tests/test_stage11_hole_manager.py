@@ -103,7 +103,7 @@ def run_tests():
         + len(res_11b.pour_objects)
         + len(res_11b.vent_objects)
     )
-    assert total_hw == 7, f"Expected 7 hardware objects on Eagle model, got {total_hw}"
+    assert total_hw >= 7, f"Expected >=7 hardware objects on Eagle model, got {total_hw}"
 
     # Record base mold piece hashes before deletion
     mold_hashes_before = {

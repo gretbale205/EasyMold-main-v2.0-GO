@@ -1,0 +1,169 @@
+{
+  "record": {
+    "spec_id": "20_hex_prism",
+    "cast_preset": "WAX_SOAP",
+    "printer_profile": "ENDER_220",
+    "requested_parts": "2",
+    "actual_pieces": 2,
+    "gen_status": "PASS",
+    "qa_status": "PASS",
+    "production_ready": true,
+    "fail_checks": [],
+    "warn_checks": [],
+    "bambu_a1": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 277.14,
+      "estimated_filament_g": 154.0,
+      "estimated_print_minutes": 269.4
+    },
+    "stl_count": 2,
+    "blend_saved": true,
+    "elapsed_sec": 0.396
+  },
+  "qa": {
+    "source_name": "HexPrism",
+    "collection_name": "EM_AutoMold_HexPrism",
+    "overall_status": "PASS",
+    "production_ready": true,
+    "checks": [
+      {
+        "check_id": "main_volume",
+        "title_tr": "Ana Kalıp Hacmi",
+        "status": "PASS",
+        "detail_tr": "Toplam hacim=277142.8 mm³ (dış kutu=390435.3 mm³)"
+      },
+      {
+        "check_id": "piece_integrity",
+        "title_tr": "Kalıp Parçaları Bütünlüğü",
+        "status": "PASS",
+        "detail_tr": "2 parça sağlam."
+      },
+      {
+        "check_id": "product_cavity",
+        "title_tr": "Ürün Boşluğu",
+        "status": "PASS",
+        "detail_tr": "Ürün hacmi=112029.0 mm³, oyulmuş boşluk=113292.5 mm³"
+      },
+      {
+        "check_id": "piece_intersection",
+        "title_tr": "Parça Kesişim Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Çakışan kopya parça yok."
+      },
+      {
+        "check_id": "boolean_success",
+        "title_tr": "Boolean Kararlılığı",
+        "status": "PASS",
+        "detail_tr": "Taşan/ters dönmüş boolean bloğu yok."
+      },
+      {
+        "check_id": "manifold_check",
+        "title_tr": "Manifold / Su Geçirmezlik",
+        "status": "PASS",
+        "detail_tr": "Tüm parçalar %100 manifold (0 açık kenar)."
+      },
+      {
+        "check_id": "pin_matching",
+        "title_tr": "Hizalama Pimleri (Erkek/Dişi)",
+        "status": "PASS",
+        "detail_tr": "2 erkek + 2 dişi konik pim eşleşmiş."
+      },
+      {
+        "check_id": "bolts_functional",
+        "title_tr": "Sabitleme Cıvataları",
+        "status": "PASS",
+        "detail_tr": "4 adet ayrım eksenine dik cıvata yerleştirildi."
+      },
+      {
+        "check_id": "pour_continuous",
+        "title_tr": "Dolum Kanalı Bağlantısı",
+        "status": "PASS",
+        "detail_tr": "Dolum kanalı boşluk(Z=26.0) <-> dış yüzey(Z=39.5 >= 37.5)"
+      },
+      {
+        "check_id": "vents_open",
+        "title_tr": "Hava Kanalları Açıklığı",
+        "status": "PASS",
+        "detail_tr": "2 hava kanalı dışarıya açık."
+      },
+      {
+        "check_id": "wall_thickness",
+        "title_tr": "Minimum Duvar Kalınlığı",
+        "status": "PASS",
+        "detail_tr": "Minimum dış duvar marjı=10.00 mm"
+      },
+      {
+        "check_id": "demold_collision",
+        "title_tr": "Çıkarılabilirlik & Çarpışma",
+        "status": "PASS",
+        "detail_tr": "PASS: 2 GEÇTİ, 0 UYARI, 0 BAŞARISIZ | Ürün çıkarma: PASS"
+      },
+      {
+        "check_id": "printer_bed_fit",
+        "title_tr": "Bambu Lab A1 Baskı Uygunluğu",
+        "status": "PASS",
+        "detail_tr": "Tabla uygun=True | PETG ~154.0 g, ~269.4 dk"
+      },
+      {
+        "check_id": "assembly_order",
+        "title_tr": "Montaj & Söküm Sırası",
+        "status": "PASS",
+        "detail_tr": "7 adım (PASS, çarpışan=0): Söküm PASS: 7 adım, 0 engelli/çarpışan"
+      }
+    ],
+    "bambu_a1_estimate": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 277.14,
+      "estimated_filament_g": 154.0,
+      "estimated_print_minutes": 269.4
+    },
+    "summary_tr": "Bağımsız 14-Nokta Kalıp QA [PASS] (Üretime Hazır=True): 14 PASS, 0 WARNING, 0 FAIL | Bambu A1 (PETG): ~154.0 g / ~269.4 dk."
+  },
+  "gen": {
+    "source_name": "HexPrism",
+    "status": "PASS",
+    "collection_name": "EM_AutoMold_HexPrism",
+    "mold_piece_names": [
+      "EM_AutoMold_Part_01",
+      "EM_AutoMold_Part_02"
+    ],
+    "core_piece_names": [],
+    "bolt_objects": [
+      "EM_Bolt_01",
+      "EM_Bolt_02",
+      "EM_Bolt_03",
+      "EM_Bolt_04"
+    ],
+    "pin_objects": [
+      "EM_Pin_01_Male",
+      "EM_Pin_01_Socket",
+      "EM_Pin_02_Male",
+      "EM_Pin_02_Socket"
+    ],
+    "pour_objects": [
+      "EM_Pour_01",
+      "EM_Pour_Funnel_01"
+    ],
+    "vent_objects": [
+      "EM_Vent_01",
+      "EM_Vent_02"
+    ],
+    "welded_component_count": 0,
+    "separate_core_count": 0,
+    "post_weld_component_count": 1,
+    "piece_count": 2,
+    "decision_log": [
+      "2 çift asimetrik konik erkek/dişi hizalama pimi oluşturuldu (tolerans=0.30 mm).",
+      "HexPrism otomatik kalıp üretimi [PASS]: 2 ana kalıp parçası + 0 ayrı maça (toplam 2 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+    ],
+    "warnings": [],
+    "reasons": [],
+    "summary_tr": "HexPrism otomatik kalıp üretimi [PASS]: 2 ana kalıp parçası + 0 ayrı maça (toplam 2 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+  }
+}

@@ -1,0 +1,179 @@
+{
+  "record": {
+    "spec_id": "10_l_bracket_4p",
+    "cast_preset": "RESIN_EPOXY",
+    "printer_profile": "BAMBU_256",
+    "requested_parts": "4",
+    "actual_pieces": 5,
+    "gen_status": "WARNING",
+    "qa_status": "FAIL",
+    "production_ready": false,
+    "fail_checks": [
+      "demold_collision",
+      "assembly_order"
+    ],
+    "warn_checks": [
+      "product_cavity"
+    ],
+    "bambu_a1": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 182.78,
+      "estimated_filament_g": 101.6,
+      "estimated_print_minutes": 177.7
+    },
+    "stl_count": 5,
+    "blend_saved": true,
+    "elapsed_sec": 0.378
+  },
+  "qa": {
+    "source_name": "LBracket",
+    "collection_name": "EM_AutoMold_LBracket",
+    "overall_status": "FAIL",
+    "production_ready": false,
+    "checks": [
+      {
+        "check_id": "main_volume",
+        "title_tr": "Ana Kalıp Hacmi",
+        "status": "PASS",
+        "detail_tr": "Toplam hacim=182776.8 mm³ (dış kutu=176400.0 mm³)"
+      },
+      {
+        "check_id": "piece_integrity",
+        "title_tr": "Kalıp Parçaları Bütünlüğü",
+        "status": "PASS",
+        "detail_tr": "5 parça sağlam."
+      },
+      {
+        "check_id": "product_cavity",
+        "title_tr": "Ürün Boşluğu",
+        "status": "WARNING",
+        "detail_tr": "Ürün hacmi=22960.0 mm³, oyulmuş boşluk=-6376.8 mm³"
+      },
+      {
+        "check_id": "piece_intersection",
+        "title_tr": "Parça Kesişim Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Çakışan kopya parça yok."
+      },
+      {
+        "check_id": "boolean_success",
+        "title_tr": "Boolean Kararlılığı",
+        "status": "PASS",
+        "detail_tr": "Taşan/ters dönmüş boolean bloğu yok."
+      },
+      {
+        "check_id": "manifold_check",
+        "title_tr": "Manifold / Su Geçirmezlik",
+        "status": "PASS",
+        "detail_tr": "Tüm parçalar %100 manifold (0 açık kenar)."
+      },
+      {
+        "check_id": "pin_matching",
+        "title_tr": "Hizalama Pimleri (Erkek/Dişi)",
+        "status": "PASS",
+        "detail_tr": "2 erkek + 2 dişi konik pim eşleşmiş."
+      },
+      {
+        "check_id": "bolts_functional",
+        "title_tr": "Sabitleme Cıvataları",
+        "status": "PASS",
+        "detail_tr": "4 adet ayrım eksenine dik cıvata yerleştirildi."
+      },
+      {
+        "check_id": "pour_continuous",
+        "title_tr": "Dolum Kanalı Bağlantısı",
+        "status": "PASS",
+        "detail_tr": "Dolum kanalı boşluk(Z=19.5) <-> dış yüzey(Z=33.0 >= 31.0)"
+      },
+      {
+        "check_id": "vents_open",
+        "title_tr": "Hava Kanalları Açıklığı",
+        "status": "PASS",
+        "detail_tr": "2 hava kanalı dışarıya açık."
+      },
+      {
+        "check_id": "wall_thickness",
+        "title_tr": "Minimum Duvar Kalınlığı",
+        "status": "PASS",
+        "detail_tr": "Minimum dış duvar marjı=10.00 mm"
+      },
+      {
+        "check_id": "demold_collision",
+        "title_tr": "Çıkarılabilirlik & Çarpışma",
+        "status": "FAIL",
+        "detail_tr": "FAIL: 2 GEÇTİ, 0 UYARI, 3 BAŞARISIZ | Ürün çıkarma: FAIL"
+      },
+      {
+        "check_id": "printer_bed_fit",
+        "title_tr": "Bambu Lab A1 Baskı Uygunluğu",
+        "status": "PASS",
+        "detail_tr": "Tabla uygun=True | PETG ~101.6 g, ~177.7 dk"
+      },
+      {
+        "check_id": "assembly_order",
+        "title_tr": "Montaj & Söküm Sırası",
+        "status": "FAIL",
+        "detail_tr": "10 adım (FAIL, çarpışan=4): Söküm FAIL: 10 adım, 4 engelli/çarpışan, 3 tutulmayan parça"
+      }
+    ],
+    "bambu_a1_estimate": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 182.78,
+      "estimated_filament_g": 101.6,
+      "estimated_print_minutes": 177.7
+    },
+    "summary_tr": "Bağımsız 14-Nokta Kalıp QA [FAIL] (Üretime Hazır=False): 11 PASS, 1 WARNING, 2 FAIL | Bambu A1 (PETG): ~101.6 g / ~177.7 dk."
+  },
+  "gen": {
+    "source_name": "LBracket",
+    "status": "WARNING",
+    "collection_name": "EM_AutoMold_LBracket",
+    "mold_piece_names": [
+      "EM_AutoMold_Part_01",
+      "EM_AutoMold_Part_02",
+      "EM_AutoMold_Part_03",
+      "EM_AutoMold_Part_04"
+    ],
+    "core_piece_names": [
+      "EM_AutoMold_Core_02"
+    ],
+    "bolt_objects": [
+      "EM_Bolt_01",
+      "EM_Bolt_02",
+      "EM_Bolt_03",
+      "EM_Bolt_04"
+    ],
+    "pin_objects": [
+      "EM_Pin_01_Male",
+      "EM_Pin_01_Socket",
+      "EM_Pin_02_Male",
+      "EM_Pin_02_Socket"
+    ],
+    "pour_objects": [
+      "EM_Pour_01",
+      "EM_Pour_Funnel_01"
+    ],
+    "vent_objects": [
+      "EM_Vent_01",
+      "EM_Vent_02"
+    ],
+    "welded_component_count": 0,
+    "separate_core_count": 1,
+    "post_weld_component_count": 2,
+    "piece_count": 5,
+    "decision_log": [
+      "Bileşen 2, kopuk olduğu için ayrı maça olarak üretildi (mesafe=3.00 mm >= 0.50 mm).",
+      "2 çift asimetrik konik erkek/dişi hizalama pimi oluşturuldu (tolerans=0.25 mm).",
+      "LBracket otomatik kalıp üretimi [WARNING]: 4 ana kalıp parçası + 1 ayrı maça (toplam 5 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+    ],
+    "warnings": [],
+    "reasons": [],
+    "summary_tr": "LBracket otomatik kalıp üretimi [WARNING]: 4 ana kalıp parçası + 1 ayrı maça (toplam 5 parça), 4 cıvata, 4 pim, 2 dolum kanalı, 2 hava kanalı yerleştirildi."
+  }
+}

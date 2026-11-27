@@ -537,8 +537,35 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
             ('4', "4 Parça (2×2)", "4 parçalı bölünmüş kalıp"),
             ('6', "6 Parça (2×3)", "6 parçalı bölünmüş kalıp"),
             ('9', "9 Parça (3×3 Alt/Orta/Üst)", "Alt, Orta ve Üst olarak 3 katman × 3 sütun = 9 parçalı kalıp"),
+            ('CUSTOM_XYZ', "Özel X×Y×Z", "X, Y ve Z eksenlerinde istediğiniz parça sayısını belirleyin"),
         ],
         default='AUTO',
+    )
+    draft_parts_x: bpy.props.IntProperty(
+        name="X Parça",
+        description="X eksenindeki kalıp parça sayısı (ör. 9)",
+        default=3, min=1, max=12,
+    )
+    draft_parts_y: bpy.props.IntProperty(
+        name="Y Parça",
+        description="Y eksenindeki kalıp parça sayısı (ör. 8)",
+        default=2, min=1, max=12,
+    )
+    draft_parts_z: bpy.props.IntProperty(
+        name="Z Parça",
+        description="Z eksenindeki kalıp parça sayısı (ör. 3)",
+        default=1, min=1, max=12,
+    )
+    pin_shape: bpy.props.EnumProperty(
+        name="Hizalama Pimi Şekli",
+        description="Kalıp parçaları arasındaki erkek/dişi hizalama pimlerinin geometrisi",
+        items=[
+            ('CONICAL', "Konik (Honik)", "Kendinden merkezlemeli konik pim + toleranslı yuva"),
+            ('CYLINDER', "Silindir", "Düz silindirik pim + toleranslı yuva"),
+            ('SPHERE', "Küre", "Yarım küre hizalama pimi + küresel yuva"),
+            ('SQUARE', "Kare", "Dönmeyi engelleyen kare prizma pim + kare yuva"),
+        ],
+        default='CONICAL',
     )
     tier_bottom_height_pct: bpy.props.FloatProperty(
         name="Alt Yükseklik (%)",
@@ -912,6 +939,40 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         default=True,
     )
 
+    # --- Stage 21: Unified Fastener/Vent Diameters & Print-Friendly Exterior Assembly Marks ---
+    pin_diameter_mm: bpy.props.FloatProperty(
+        name="Hizalama Pimi Çapı (mm)",
+        description="Hizalama pimlerinin taban çapı (mm)",
+        default=5.6, min=2.0, max=12.0, soft_max=10.0,
+    )
+    vent_diameter_mm: bpy.props.FloatProperty(
+        name="Hava Deliği Çapı (mm)",
+        description="Hava tahliye kanallarının çapı (mm)",
+        default=2.4, min=1.0, max=6.0, soft_max=5.0,
+    )
+    outer_mark_style: bpy.props.EnumProperty(
+        name="Dış Yüzey İşareti",
+        description="Kalıp parçalarının yanlış dizilmesini önleyen baskı dostu dış yüzey işareti",
+        items=[
+            ('NONE', "Kapalı", "Dış yüzey işareti ekleme"),
+            ('ALIGN_LINE', "Birleşim Çizgisi (45° V-Oluk)", "Dış derzlerde birleşen 45° baskı dostu hizalama olukları"),
+            ('NUMBER', "Parça Numarası (1, 2, 3...)", "Her parçanın dış yüzüne numara kazı"),
+            ('LETTER_NUM', "Harf + Sayı (A1, A2, B1...)", "Her parçanın dış yüzüne harf-sayı kodu kazı"),
+            ('BOTH', "Çizgi + Kod (Önerilen)", "Hem birleşim çizgisi hem harf-sayı kodu ekle"),
+        ],
+        default='BOTH',
+    )
+    outer_mark_depth_mm: bpy.props.FloatProperty(
+        name="İşaret Derinliği (mm)",
+        description="Dış yüzey çizgi ve harf/sayı kazıma derinliği (mm, desteksiz 3D baskı için 0.6-1.2 mm önerilir)",
+        default=0.8, min=0.4, max=2.0,
+    )
+    outer_mark_size_mm: bpy.props.FloatProperty(
+        name="İşaret Boyutu (mm)",
+        description="Dış yüzey harf/sayı yüksekliği ve çizgi genişliği (mm)",
+        default=6.0, min=3.0, max=14.0,
+    )
+
 
 def _on_layer_update(props, context):
     from . import utils
@@ -1047,6 +1108,8 @@ _SCENE_REPORT_PROPS = (
     "easymold_wizard_analysis",
     "easymold_wizard_fit_summary",
     "easymold_draft_heatmap_summary",
+    "easymold_wizard_short_status",
+    "easymold_wizard_short_advice",
 )
 
 

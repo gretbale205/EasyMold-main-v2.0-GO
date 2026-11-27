@@ -87,8 +87,48 @@ def _halfspace_for_plane(name, origin: Vector, normal: Vector, far: float):
     return mesh
 
 
-def _bool_with_mesh(obj, cutter_mesh, operation, coll):
-    """Apply boolean modifier using MANIFOLD (falling back to EXACT if open)."""
+def _mesh_world_aabb(obj):
+    if not obj.data.vertices:
+        return Vector((0.0, 0.0, 0.0)), Vector((0.0, 0.0, 0.0))
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    lo = Vector((min(p.x for p in corners), min(p.y for p in corners), min(p.z for p in corners)))
+    hi = Vector((max(p.x for p in corners), max(p.y for p in corners), max(p.z for p in corners)))
+    return lo, hi
+
+
+def _bisect_cut_fallback(obj, origin: Vector, normal: Vector, keep_positive: bool):
+    """Deterministic BMesh bisect_plane + cap fill fallback when boolean inverts/explodes an open mesh."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        geom = bm.verts[:] + bm.edges[:] + bm.faces[:]
+        ret = bmesh.ops.bisect_plane(
+            bm,
+            geom=geom,
+            dist=1e-4,
+            plane_co=origin,
+            plane_no=normal,
+            clear_inner=keep_positive,
+            clear_outer=not keep_positive,
+        )
+        cut_edges = [e for e in ret.get("geom_cut", []) if isinstance(e, bmesh.types.BMEdge)]
+        if cut_edges:
+            try:
+                bmesh.ops.triangle_fill(bm, edges=cut_edges, use_beauty=True)
+            except Exception:
+                pass
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.to_mesh(obj.data)
+    finally:
+        bm.free()
+    obj.data.update()
+
+
+def _bool_with_mesh(obj, cutter_mesh, operation, coll, *, orig_aabb=None, plane_spec=None):
+    """Apply boolean modifier using MANIFOLD (falling back to EXACT if open),
+    with strict AABB & positive-volume sanity check to prevent inverted giant halfspace absorption!
+    """
+    orig_data_copy = obj.data.copy()
     cutter = bpy.data.objects.new("EasyMold_CutTmp", cutter_mesh)
     coll.objects.link(cutter)
     mod = obj.modifiers.new("EasyMold_Cut", 'BOOLEAN')
@@ -105,6 +145,34 @@ def _bool_with_mesh(obj, cutter_mesh, operation, coll):
     bpy.data.objects.remove(cutter, do_unlink=True)
     if cutter_mesh.users == 0:
         bpy.data.meshes.remove(cutter_mesh)
+
+    # Sanity guard: reject inverted boolean that absorbed the giant halfspace box or went negative volume!
+    corrupted = False
+    if orig_aabb is not None and obj.data.vertices:
+        n_lo, n_hi = _mesh_world_aabb(obj)
+        o_lo, o_hi = orig_aabb
+        pad = 2.0
+        if (
+            n_lo.x < o_lo.x - pad or n_lo.y < o_lo.y - pad or n_lo.z < o_lo.z - pad
+            or n_hi.x > o_hi.x + pad or n_hi.y > o_hi.y + pad or n_hi.z > o_hi.z + pad
+        ):
+            corrupted = True
+        else:
+            vol = utils.mesh_volume(obj.data)
+            if vol < -1e-2:
+                corrupted = True
+
+    if corrupted and plane_spec is not None:
+        # Restore pre-cut mesh and apply clean BMesh bisect_plane fallback
+        bad_m = obj.data
+        obj.data = orig_data_copy
+        if bad_m.users == 0:
+            bpy.data.meshes.remove(bad_m)
+        origin, normal, keep_pos = plane_spec
+        _bisect_cut_fallback(obj, origin, normal, keep_positive=keep_pos)
+    else:
+        if orig_data_copy.users == 0:
+            bpy.data.meshes.remove(orig_data_copy)
 
 
 def _drop_tiny_slivers(obj, keep=0.015):
@@ -130,18 +198,22 @@ def cut_block_by_planes(block_obj, planes, coll, prefix="Mold", far=500.0):
     Returns list of (piece_obj, cut_normals) where every piece is cleaned of slivers
     and tagged with printable down directions.
     """
+    orig_lo, orig_hi = _mesh_world_aabb(block_obj)
+    block_span = max((orig_hi - orig_lo).length, 10.0)
+    safe_far = min(float(far), max(block_span * 1.5 + 20.0, 40.0))
     pieces = [(block_obj, [])]
 
     for p_idx, spec in enumerate(planes):
         origin = spec.origin
         normal = spec.normal.normalized()
-        half_mesh = _halfspace_for_plane(f"CutHalf_{p_idx}", origin, normal, far)
+        half_mesh = _halfspace_for_plane(f"CutHalf_{p_idx}", origin, normal, safe_far)
         next_pieces = []
         for obj, normals in pieces:
+            p_aabb = _mesh_world_aabb(obj)
             minus = bpy.data.objects.new(obj.name, obj.data.copy())
             coll.objects.link(minus)
-            _bool_with_mesh(obj, half_mesh.copy(), 'INTERSECT', coll)
-            _bool_with_mesh(minus, half_mesh.copy(), 'DIFFERENCE', coll)
+            _bool_with_mesh(obj, half_mesh.copy(), 'INTERSECT', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, True))
+            _bool_with_mesh(minus, half_mesh.copy(), 'DIFFERENCE', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, False))
             for part, side_n in ((obj, -normal), (minus, normal)):
                 if not part.data.vertices:
                     m = part.data

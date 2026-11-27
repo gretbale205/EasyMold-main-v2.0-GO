@@ -1,0 +1,672 @@
+{
+  "total_models": 25,
+  "production_ready_count": 17,
+  "fail_count": 8,
+  "total_elapsed_sec": 12.5,
+  "output_dir": "E:\\EasyMold-main\\testmodel\\easymold_reports\\easymold_benchmark_molds",
+  "results": [
+    {
+      "spec_id": "01_cube_40mm_epoxy",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 150.97,
+        "estimated_filament_g": 83.9,
+        "estimated_print_minutes": 146.8
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.391
+    },
+    {
+      "spec_id": "02_cube_40mm_plaster",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 150.97,
+        "estimated_filament_g": 83.9,
+        "estimated_print_minutes": 146.8
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.379
+    },
+    {
+      "spec_id": "03_candle_pillar",
+      "cast_preset": "WAX_SOAP",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 312.23,
+        "estimated_filament_g": 173.5,
+        "estimated_print_minutes": 303.6
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.422
+    },
+    {
+      "spec_id": "04_candle_tapered",
+      "cast_preset": "WAX_SOAP",
+      "printer_profile": "PRUSA_MK4",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 463.3,
+        "estimated_filament_g": 257.4,
+        "estimated_print_minutes": 450.4
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.447
+    },
+    {
+      "spec_id": "05_star_relief",
+      "cast_preset": "SILICONE_TIN",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 277.84,
+        "estimated_filament_g": 154.4,
+        "estimated_print_minutes": 270.1
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.487
+    },
+    {
+      "spec_id": "06_star_8pt_plaster",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "ENDER_220",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 373.93,
+        "estimated_filament_g": 207.8,
+        "estimated_print_minutes": 363.5
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.538
+    },
+    {
+      "spec_id": "07_ghost_poly",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 251.83,
+        "estimated_filament_g": 139.9,
+        "estimated_print_minutes": 244.8
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.377
+    },
+    {
+      "spec_id": "08_sphere_50mm",
+      "cast_preset": "SILICONE_TIN",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "PASS",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 277.71,
+        "estimated_filament_g": 154.3,
+        "estimated_print_minutes": 270.0
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.484
+    },
+    {
+      "spec_id": "09_ellipsoid_soap",
+      "cast_preset": "WAX_SOAP",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 189.53,
+        "estimated_filament_g": 105.3,
+        "estimated_print_minutes": 184.3
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.38
+    },
+    {
+      "spec_id": "10_l_bracket_4p",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "4",
+      "actual_pieces": 5,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [
+        "product_cavity"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 182.78,
+        "estimated_filament_g": 101.6,
+        "estimated_print_minutes": 177.7
+      },
+      "stl_count": 5,
+      "blend_saved": true,
+      "elapsed_sec": 0.378
+    },
+    {
+      "spec_id": "11_winged_eagle_4p",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "4",
+      "actual_pieces": 6,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [
+        "product_cavity"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 323.49,
+        "estimated_filament_g": 179.7,
+        "estimated_print_minutes": 314.5
+      },
+      "stl_count": 6,
+      "blend_saved": true,
+      "elapsed_sec": 0.382
+    },
+    {
+      "spec_id": "12_winged_eagle_9p",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "9",
+      "actual_pieces": 11,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [
+        "product_cavity"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 324.94,
+        "estimated_filament_g": 180.5,
+        "estimated_print_minutes": 315.9
+      },
+      "stl_count": 11,
+      "blend_saved": true,
+      "elapsed_sec": 0.281
+    },
+    {
+      "spec_id": "13_mug_handle",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "4",
+      "actual_pieces": 5,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 303.28,
+        "estimated_filament_g": 168.5,
+        "estimated_print_minutes": 294.9
+      },
+      "stl_count": 5,
+      "blend_saved": true,
+      "elapsed_sec": 0.378
+    },
+    {
+      "spec_id": "14_multi_island_core",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 3,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 140.4,
+        "estimated_filament_g": 78.0,
+        "estimated_print_minutes": 136.5
+      },
+      "stl_count": 3,
+      "blend_saved": true,
+      "elapsed_sec": 0.425
+    },
+    {
+      "spec_id": "15_stepped_pyramid",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "PRUSA_MK4",
+      "requested_parts": "4",
+      "actual_pieces": 6,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [
+        "product_cavity"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 401.57,
+        "estimated_filament_g": 223.1,
+        "estimated_print_minutes": 390.4
+      },
+      "stl_count": 6,
+      "blend_saved": true,
+      "elapsed_sec": 0.397
+    },
+    {
+      "spec_id": "16_arch_bridge",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "4",
+      "actual_pieces": 6,
+      "gen_status": "WARNING",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "main_volume",
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [
+        "product_cavity"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 227.5,
+        "estimated_filament_g": 126.4,
+        "estimated_print_minutes": 221.2
+      },
+      "stl_count": 6,
+      "blend_saved": true,
+      "elapsed_sec": 0.383
+    },
+    {
+      "spec_id": "17_torus_ring",
+      "cast_preset": "SILICONE_TIN",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "PASS",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 205.67,
+        "estimated_filament_g": 114.3,
+        "estimated_print_minutes": 200.0
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.548
+    },
+    {
+      "spec_id": "18_tall_vase",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "4",
+      "actual_pieces": 4,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 504.16,
+        "estimated_filament_g": 280.1,
+        "estimated_print_minutes": 490.2
+      },
+      "stl_count": 4,
+      "blend_saved": true,
+      "elapsed_sec": 0.364
+    },
+    {
+      "spec_id": "19_thin_plaque_9p",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "9",
+      "actual_pieces": 9,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 299.0,
+        "estimated_filament_g": 166.1,
+        "estimated_print_minutes": 290.7
+      },
+      "stl_count": 9,
+      "blend_saved": true,
+      "elapsed_sec": 0.239
+    },
+    {
+      "spec_id": "20_hex_prism",
+      "cast_preset": "WAX_SOAP",
+      "printer_profile": "ENDER_220",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "PASS",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 277.14,
+        "estimated_filament_g": 154.0,
+        "estimated_print_minutes": 269.4
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.396
+    },
+    {
+      "spec_id": "21_octa_column",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 300.82,
+        "estimated_filament_g": 167.1,
+        "estimated_print_minutes": 292.5
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.383
+    },
+    {
+      "spec_id": "22_small_charm_sla",
+      "cast_preset": "SILICONE_TIN",
+      "printer_profile": "SLA_RESIN",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "FAIL",
+      "production_ready": false,
+      "fail_checks": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "warn_checks": [],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 69.86,
+        "estimated_filament_g": 38.8,
+        "estimated_print_minutes": 67.9
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.469
+    },
+    {
+      "spec_id": "23_deep_block_6p",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "6",
+      "actual_pieces": 6,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 277.65,
+        "estimated_filament_g": 154.3,
+        "estimated_print_minutes": 269.9
+      },
+      "stl_count": 6,
+      "blend_saved": true,
+      "elapsed_sec": 0.297
+    },
+    {
+      "spec_id": "24_flat_coaster",
+      "cast_preset": "RESIN_EPOXY",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "2",
+      "actual_pieces": 2,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 298.35,
+        "estimated_filament_g": 165.8,
+        "estimated_print_minutes": 290.1
+      },
+      "stl_count": 2,
+      "blend_saved": true,
+      "elapsed_sec": 0.475
+    },
+    {
+      "spec_id": "25_large_relief_9p",
+      "cast_preset": "PLASTER_CONCRETE",
+      "printer_profile": "BAMBU_256",
+      "requested_parts": "9",
+      "actual_pieces": 9,
+      "gen_status": "PASS",
+      "qa_status": "WARNING",
+      "production_ready": true,
+      "fail_checks": [],
+      "warn_checks": [
+        "assembly_order"
+      ],
+      "bambu_a1": {
+        "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+        "filament": "PETG",
+        "fits_bed": true,
+        "oversized_pieces": [],
+        "total_mold_volume_cm3": 463.4,
+        "estimated_filament_g": 257.5,
+        "estimated_print_minutes": 450.5
+      },
+      "stl_count": 9,
+      "blend_saved": true,
+      "elapsed_sec": 0.244
+    }
+  ]
+}
