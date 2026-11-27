@@ -2296,8 +2296,9 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             self.report({'WARNING'}, "Dışa aktarmak için önce kaynak modeli seçin.")
             return {'CANCELLED'}
 
-        # 1. If a standard EasyMold result collection exists, delegate to existing object.easymold_export
-        if utils.find_result(source) is not None:
+        # 1. If a legacy non-AutoMold EasyMold result collection exists, delegate to object.easymold_export
+        res_c = utils.find_result(source)
+        if res_c is not None and not res_c.name.startswith("EM_AutoMold_"):
             return bpy.ops.object.easymold_export()
 
         # 2. Otherwise export the Stage 11B AutoMold collection pieces via export.export_pieces
@@ -2307,10 +2308,7 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             self.report({'WARNING'}, "Önce '2. Kalıbı Otomatik Üret' adımını çalıştırın.")
             return {'CANCELLED'}
 
-        pieces = [
-            o for o in coll.objects
-            if o.type == 'MESH' and (o.name.startswith("EM_AutoMold_Part_") or o.name.startswith("EM_AutoMold_Core_"))
-        ]
+        pieces = auto_mold_orchestrator.get_group_pieces(coll)
         if not pieces:
             self.report({'WARNING'}, "Dışa aktarılacak kalıp parçası bulunamadı.")
             return {'CANCELLED'}
@@ -2323,6 +2321,48 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
 
         try:
             paths, _info = export.export_pieces(pieces, folder, fmt, source.name)
+            # Roadmap Stage 7 (v2.5.0): Write independent QA JSON + Turkish Assembly/Casting/Bambu-A1 Instructions!
+            qa = mold_qa_validator.run_independent_mold_qa(source, coll, props)
+            qa_path = os.path.join(folder, "mold_qa_report.json")
+            with open(qa_path, "w", encoding="utf-8") as qf:
+                json.dump(qa.to_dict(), qf, indent=2, ensure_ascii=False)
+
+            bambu = qa.bambu_a1_estimate or {}
+            bolts = [o for o in coll.objects if o.name.startswith("EM_Bolt_")]
+            pins = [o for o in coll.objects if o.name.startswith("EM_Pin_") and "_Male" in o.name]
+            nuts = [o for o in coll.objects if o.name.startswith("EM_Nut_")]
+            vents = [o for o in coll.objects if o.name.startswith("EM_Vent_")]
+            seals = [o for o in coll.objects if o.name.startswith("EM_Seal_")]
+            marks = [o for o in coll.objects if o.name.startswith("EM_Mark_")]
+            guide_lines = [
+                f"# EasyMold v2.5.0 — Üretim, Montaj ve Döküm Talimatı ({source.name})",
+                "",
+                f"- **Bağımsız 14-Nokta QA Durumu:** `{qa.overall_status}` (Üretime Hazır: `{qa.production_ready}`)",
+                f"- **Dışa Aktarılan Parçalar ({len(paths)} {fmt}):** " + ", ".join(os.path.basename(p) for p in paths),
+                f"- **Donanım Özeti:** {len(bolts)} cıvata (Ø{getattr(props, 'bolt_diameter', 4.0):.1f} mm), "
+                f"{len(pins)} çift hizalama pimi (Ø{getattr(props, 'pin_diameter_mm', 5.6):.1f} mm, {getattr(props, 'pin_shape', 'CONICAL')}), "
+                f"{len(nuts)} altıgen somun yuvası, {len(vents)} hava kanalı (Ø{getattr(props, 'vent_diameter_mm', 2.4):.1f} mm), "
+                f"{len(seals)} sızdırmazlık kanalı, {len(marks)} dış montaj işareti.",
+                "",
+                "## 1. 3D Baskı Önerileri (Bambu Lab A1 Combo / OrcaSlicer)",
+                f"- **Tabla Uygunluğu (256×256×256 mm):** `{'UYGUN' if bambu.get('fits_bed', True) else 'TAŞIYOR'}`",
+                f"- **Tahmini Filament ({bambu.get('filament', 'PETG')}):** ~{bambu.get('estimated_filament_g', 0)} g (yaklaşık tahmin)",
+                f"- **Tahmini Baskı Süresi:** ~{bambu.get('estimated_print_minutes', 0)} dk (yaklaşık tahmin)",
+                "- **Önerilen Dilimleyici Ayarları:** 0.20 mm katman, 3–4 duvar (wall loops), %20–25 Gyroid dolgu, dış işaretler ve 45° V-oluklar desteksiz basılır.",
+                "",
+                "## 2. Montaj Sırası",
+                "1. Parçaların dış yüzündeki harf/sayı kodlarını ve 45° birleşim çizgilerini eşleştirin.",
+                "2. Sızdırmazlık kanalı açıksa ince silikon fitil / O-ring yerleştirin veya dış birleşime kalıp ayırıcı uygulayın.",
+                "3. Parçaları hizalama pimlerinden oturtup altıgen somun yuvalarına somunları yerleştirin ve cıvataları çapraz sırayla sıkın.",
+                "",
+                "## 3. Döküm ve Söküm Talimatı",
+                f"- **Döküm Profili:** `{getattr(props, 'wizard_cast_preset', 'SILICONE_TIN')}` / `{getattr(props, 'cast_material', 'EPOXY')}` (Geometrik tahmin, Non-CFD).",
+                "- Döküm malzemesini üst huniden yavaşça doldurun; tüm hava kanallarından malzeme göründüğünde dökümü durdurun.",
+                "- Kürlenme tamamlandıktan sonra önce boydan boya saplama cıvatalarını sökün, ardından dış parçalardan içe doğru nazikçe ayırın.",
+            ]
+            guide_path = os.path.join(folder, "montaj_ve_dokum_talimati.md")
+            with open(guide_path, "w", encoding="utf-8") as gf:
+                gf.write("\n".join(guide_lines) + "\n")
         except Exception as exc:
             err_txt = error_reporter.format_error_report("WIZARD_EXPORT_FAILED", str(exc))
             vset = getattr(context.scene, "easymold_variant_settings", None)
@@ -2332,7 +2372,7 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             self.report({'ERROR'}, f"Dışa aktarma hatası: {exc}")
             return {'CANCELLED'}
 
-        self.report({'INFO'}, f"Dışa aktarıldı ({fmt}): {len(paths)} dosya -> {folder}")
+        self.report({'INFO'}, f"Üretim paketi dışa aktarıldı ({fmt}): {len(paths)} dosya + QA & talimat -> {folder}")
         return {'FINISHED'}
 
 

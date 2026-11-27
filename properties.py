@@ -972,6 +972,11 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         description="Dış yüzey harf/sayı yüksekliği ve çizgi genişliği (mm)",
         default=6.0, min=3.0, max=14.0,
     )
+    use_nut_pockets: bpy.props.BoolProperty(
+        name="Somun Yuvası (Altıgen)",
+        description="Boydan boya sabitleme cıvatalarının dış çıkışlarına altıgen somun/cıvata başı yuvası açar",
+        default=True,
+    )
 
 
 def _on_layer_update(props, context):

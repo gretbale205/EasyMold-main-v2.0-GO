@@ -52,10 +52,10 @@ WARNING = "WARNING"
 FAIL = "FAIL"
 SKIP = "SKIP"
 
-HARDWARE_PREFIXES = ("EM_Bolt_", "EM_Pin_", "EM_Pour_", "EM_Vent_", "EM_Seal_", "EM_Mark_")
+HARDWARE_PREFIXES = ("EM_Bolt_", "EM_Pin_", "EM_Pour_", "EM_Vent_", "EM_Seal_", "EM_Mark_", "EM_Nut_")
 HELPER_PREFIXES = (
     "EM_Draft_", "EM_CutTool_", "EM_AutoMold_", "EM_Bolt_", "EM_Pin_",
-    "EM_Pour_", "EM_Vent_", "EM_Seal_", "EM_Mark_", "EM_FitTest_", "EM_Clip_", "V1_", "V2_", "V3_",
+    "EM_Pour_", "EM_Vent_", "EM_Seal_", "EM_Mark_", "EM_Nut_", "EM_FitTest_", "EM_Clip_", "V1_", "V2_", "V3_",
 )
 GROUP_UUID_PROP = "easymold_group_uuid"
 ACTIVE_GROUP_UUID_PROP = "easymold_active_group_uuid"
@@ -361,8 +361,9 @@ def _create_separate_core_piece(
     comp: ata.ComponentInfo,
     margin_mm: float,
     coll: Any,
+    work_source: Any = None,
 ) -> Any:
-    """Build a dedicated core/insert mold block around a detached secondary component."""
+    """Build a dedicated cavity-carved watertight core/insert mold block around a detached secondary component (v2.3.0)."""
     pad = max(float(margin_mm) * 0.5, 4.0)
     lo = Vector(comp.bbox_min_mm) - Vector((pad, pad, pad))
     hi = Vector(comp.bbox_max_mm) + Vector((pad, pad, pad))
@@ -370,8 +371,39 @@ def _create_separate_core_piece(
     mesh = utils.box_mesh(cname, lo, hi)
     obj = bpy.data.objects.new(cname, mesh)
     obj["easymold_core_component_id"] = int(comp.component_id)
+    obj["easymold_obj_role"] = "CORE"
     export.set_down(obj, [Vector((0.0, 0.0, -1.0))])
     coll.objects.link(obj)
+
+    # Roadmap Stage 3 (Section 9): Carve real product geometry out of the core block (not just a solid bounding box!)
+    if work_source is not None and getattr(work_source, "type", None) == "MESH":
+        orig_vol = utils.mesh_volume(obj.data)
+        solvers = mold_boolean_engine._available_boolean_solvers()
+        try_solvers = [s for s in ('MANIFOLD', 'EXACT', 'FLOAT') if s in solvers] or ['EXACT']
+        for slv in try_solvers:
+            mod = obj.modifiers.new(name="EM_CoreCarve", type='BOOLEAN')
+            mod.operation = 'DIFFERENCE'
+            mod.object = work_source
+            mod.solver = slv
+            try:
+                dg = bpy.context.evaluated_depsgraph_get()
+                ev = obj.evaluated_get(dg)
+                carved_m = bpy.data.meshes.new_from_object(ev)
+                obj.modifiers.remove(mod)
+                c_vol = utils.mesh_volume(carved_m)
+                if len(carved_m.polygons) >= 4 and 1.0 < c_vol < orig_vol - 0.1 and utils.open_edges(carved_m) == 0:
+                    old_m = obj.data
+                    obj.data = carved_m
+                    carved_m.name = old_m.name
+                    if old_m.users == 0:
+                        bpy.data.meshes.remove(old_m)
+                    obj["easymold_core_carved"] = True
+                    break
+                else:
+                    bpy.data.meshes.remove(carved_m)
+            except Exception:
+                if mod.name in obj.modifiers:
+                    obj.modifiers.remove(mod)
     return obj
 
 
@@ -750,13 +782,20 @@ def toggle_automold_explode(
     if not pieces:
         return {"ok": False, "moved": 0, "summary_tr": "Patlatılacak kalıp parçası bulunamadı."}
 
-    # Compute center of all pieces in closed position
+    # Compute center & full 3D bounds of all pieces in closed position
     centers = []
+    xs, ys, zs = [], [], []
     for p in pieces:
         prev = Vector(p.get("easymold_explode_shift", (0.0, 0.0, 0.0)))
         lo, hi = _aabb_world(p)
-        centers.append(((lo + hi) * 0.5) - prev)
+        lo_c = lo - prev
+        hi_c = hi - prev
+        xs.extend([lo_c.x, hi_c.x]); ys.extend([lo_c.y, hi_c.y]); zs.extend([lo_c.z, hi_c.z])
+        centers.append((lo_c + hi_c) * 0.5)
     avg_center = sum(centers, Vector((0.0, 0.0, 0.0))) / float(len(centers))
+    mold_diag = (Vector((max(xs), max(ys), max(zs))) - Vector((min(xs), min(ys), min(zs)))).length if xs else 80.0
+    # v2.1.0: Scale explode distance proportionally so the inner 3D model is clearly visible!
+    eff_dist = max(float(distance_mm), mold_diag * 0.55, 48.0)
 
     moved = 0
     for p, c_closed in zip(pieces, centers):
@@ -769,7 +808,7 @@ def toggle_automold_explode(
                 d = Vector((0.0, 0.0, 1.0))
             else:
                 d.normalize()
-            shift = d * float(distance_mm)
+            shift = d * eff_dist
             p.location += shift
             p["easymold_explode_shift"] = (float(shift.x), float(shift.y), float(shift.z))
         else:
@@ -878,8 +917,14 @@ def build_automold_animation(
     # Reset pieces to closed base position first
     toggle_automold_explode(source=source, context=ctx, explode=False, group_uuid=str(coll.get(GROUP_UUID_PROP, "")))
 
-    centers = [(_aabb_world(p)[0] + _aabb_world(p)[1]) * 0.5 for p in pieces]
+    aabbs = [_aabb_world(p) for p in pieces]
+    centers = [(lo + hi) * 0.5 for lo, hi in aabbs]
     avg_c = sum(centers, Vector((0.0, 0.0, 0.0))) / float(len(centers))
+    g_lo = Vector((min(lo.x for lo, _ in aabbs), min(lo.y for lo, _ in aabbs), min(lo.z for lo, _ in aabbs)))
+    g_hi = Vector((max(hi.x for _, hi in aabbs), max(hi.y for _, hi in aabbs), max(hi.z for _, hi in aabbs)))
+    mold_diag = (g_hi - g_lo).length
+    # v2.1.0: Scale disassembly travel so the inner 3D model is clearly visible from every angle!
+    eff_dist = max(float(distance_mm), mold_diag * 0.60, 52.0)
 
     f_step = max(int(frames_per_phase), 10)
     m = str(mode or "CYCLE").upper()
@@ -890,7 +935,7 @@ def build_automold_animation(
         base_loc = p.location.copy()
         d = c_closed - avg_c
         d = d.normalized() if d.length > 1e-4 else Vector((0.0, 0.0, 1.0))
-        exp_loc = base_loc + d * float(distance_mm)
+        exp_loc = base_loc + d * eff_dist
 
         if m == "DISASSEMBLY":
             p.location = base_loc
@@ -1148,7 +1193,7 @@ def auto_generate_mold(
         core_piece_names: List[str] = []
         margin_val = float(props.margin) if props is not None else 10.0
         for c in far_islands:
-            core_obj = _create_separate_core_piece(c, margin_val, coll)
+            core_obj = _create_separate_core_piece(c, margin_val, coll, work_source=work_source)
             core_objs.append(core_obj)
             core_piece_names.append(core_obj.name)
             decision_log.append(
@@ -1232,10 +1277,11 @@ def auto_generate_mold(
         pin_base_r = max(float(getattr(props, "pin_diameter_mm", 5.6)) * 0.5, 1.0) if props else 2.8
         pin_tip_r = max(0.6, pin_base_r * 0.62)
 
-        # Asymmetric poka-yoke locations on the actual parting plane (prevents backwards assembly!)
+        # Asymmetric poka-yoke locations on the actual parting plane (placed in mid-edge zone clear of cyclic corner bolts!)
+        span_v = mold_hi[v_idx] - mold_lo[v_idx]
         pin_uv_offsets = [
-            (mold_lo[u_idx] + edge_in, mid_pt[v_idx] + (mold_hi[v_idx] - mid_pt[v_idx]) * 0.55),
-            (mold_hi[u_idx] - edge_in, mid_pt[v_idx] - (mid_pt[v_idx] - mold_lo[v_idx]) * 0.35),
+            (mold_lo[u_idx] + edge_in, mid_pt[v_idx] + min(span_v * 0.10, 4.0)),
+            (mold_hi[u_idx] - edge_in, mid_pt[v_idx] - min(span_v * 0.14, 5.5)),
         ]
         pin_shape = str(getattr(props, "pin_shape", "CONICAL")) if props is not None else "CONICAL"
         for idx, (pu, pv) in enumerate(pin_uv_offsets, 1):
@@ -1243,6 +1289,9 @@ def auto_generate_mold(
             loc[s_idx] = split_coord
             loc[u_idx] = pu
             loc[v_idx] = pv
+            # Verify clearance from initial cyclic corner bolts; nudge along v_idx toward center if needed
+            if not _point_clear_of_cylinders(loc, bolt_objs, min_clearance=pin_base_r + 3.5):
+                loc[v_idx] = mid_pt[v_idx] + (3.0 if idx == 1 else -4.0)
             male_obj, female_obj = mold_boolean_engine.create_registration_pair(
                 f"{idx:02d}",
                 loc,
@@ -1267,11 +1316,19 @@ def auto_generate_mold(
         p_rep = pouring_engine.analyze_pouring(work_source, props)
         v_rep = vent_engine.analyze_venting(work_source, props)
 
-        cast_preset_id = getattr(props, "wizard_cast_preset", "SILICONE_TIN") if props else "SILICONE_TIN"
+        cast_preset_id = str(getattr(props, "wizard_cast_preset", "SILICONE_TIN")) if props else "SILICONE_TIN"
+        cast_mat_id = str(getattr(props, "cast_material", "EPOXY")) if props else "EPOXY"
         cast_prof = printer_profiles.get_cast_preset(cast_preset_id)
+        is_plaster = ("PLASTER" in cast_preset_id.upper() or "GYPSUM" in cast_preset_id.upper() or "PLASTER" in cast_mat_id.upper())
+        is_epoxy = ("EPOXY" in cast_preset_id.upper() or "RESIN" in cast_preset_id.upper() or "EPOXY" in cast_mat_id.upper())
 
         pour_objs: List[Any] = []
         p_rad = max(float(cast_prof.sprue_radius_mm), float(p_rep.recommended_sprue_r_mm), 3.0)
+        if is_plaster:
+            p_rad = max(p_rad, 4.5)  # Wider anti-clog sprue for thick casting plaster (Non-CFD geometric rule)
+            decision_log.append(f"Alçı döküm profili (geometrik tahmin, Non-CFD): tıkanma önleyici geniş dolum yarıçapı={p_rad:.1f} mm.")
+        elif is_epoxy:
+            decision_log.append(f"Epoksi döküm profili (geometrik tahmin, Non-CFD): kabarcık tahliye öncelikli çoklu hava kanalı aktif.")
         funnel_r = p_rad * 1.85
         # Find highest real vertex of work_source near center XY so pour channel ALWAYS pierces the cavity!
         ws_mw = _true_matrix_world(work_source)
@@ -1318,10 +1375,10 @@ def auto_generate_mold(
         coll.objects.link(funnel_obj)
         pour_objs.append(funnel_obj)
 
-        # Stage 19+21: Multi-Peak Air Vent Detector honoring `vent_diameter_mm` & zero overhang piercing!
+        # Stage 19+21+25: Multi-Peak Air Vent Detector honoring `vent_diameter_mm`, material profile & zero overhang piercing!
         vent_objs: List[Any] = []
         user_vent_r = float(getattr(props, "vent_diameter_mm", 2.4)) * 0.5 if props is not None else 1.2
-        v_rad_default = max(user_vent_r, 0.5)
+        v_rad_default = max(user_vent_r, 1.5 if is_plaster else 0.5)
         min_pour_sep = funnel_r + v_rad_default + 3.5
         vent_candidates: List[Vector] = []
 
@@ -1421,18 +1478,38 @@ def auto_generate_mold(
                 elif p_mid_s > sp_coord and _aabb_overlaps(f_lo, f_hi, p_lo, p_hi, pad=1.0):
                     _attach_non_destructive_boolean(p_obj, female_obj)
 
-        # Assign persistent UUID & group metadata to collection, source, and every piece (FAZ 1.1)
+        # Assign persistent UUID & standardized object roles (Roadmap Stage 1 Section 4)
         group_uuid = str(uuid.uuid4())
         coll[GROUP_UUID_PROP] = group_uuid
         coll["easymold_source_name"] = source.name
         coll["easymold_version"] = 1
         source[GROUP_UUID_PROP] = group_uuid
+        source["easymold_obj_role"] = "SOURCE"
         if scene is not None:
             scene[ACTIVE_GROUP_UUID_PROP] = group_uuid
-        for p_obj in all_mold_pieces:
+        for p_obj in piece_objs:
             p_obj[GROUP_UUID_PROP] = group_uuid
             p_obj["easymold_is_piece"] = True
+            p_obj["easymold_obj_role"] = "MOLD_PART"
             p_obj["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+        for c_obj in core_objs:
+            c_obj[GROUP_UUID_PROP] = group_uuid
+            c_obj["easymold_is_piece"] = True
+            c_obj["easymold_obj_role"] = "CORE"
+            c_obj["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+        for b_obj in bolt_objs:
+            b_obj["easymold_obj_role"] = "FASTENING_HARDWARE"
+        for pn_obj in pin_objs:
+            pn_obj["easymold_obj_role"] = "ALIGNMENT_HARDWARE"
+        for pr_obj in pour_objs:
+            pr_obj["easymold_obj_role"] = "POUR_CHANNEL"
+        for vn_obj in vent_objs:
+            vn_obj["easymold_obj_role"] = "VENT_CHANNEL"
+        for prev_o in coll.objects:
+            if "MasterPreview" in prev_o.name:
+                prev_o["easymold_obj_role"] = "MASTER_PREVIEW"
+                prev_o.hide_viewport = True
+                prev_o.hide_render = True
 
         # FAZ 1.2: Optionally bake hardware (bolts, conical male/female pins, pour, vents) into real mesh geometry
         # so moving/rotating/exploding pieces NEVER loses holes or registration pins!
@@ -1464,6 +1541,13 @@ def auto_generate_mold(
                 sm_rep = mhc.apply_sealing_and_outer_marks(coll, source=source, context=ctx)
                 if sm_rep.get("seals_added", 0) or sm_rep.get("marks_added", 0):
                     decision_log.append(sm_rep["summary_tr"])
+            except Exception:
+                pass
+            # Stage 25 (v2.4.0): Apply 6-sided hex nut pockets at outer through-bolt exits!
+            try:
+                nut_rep = mhc.apply_hex_nut_pockets(coll, context=ctx)
+                if nut_rep.get("pockets_added", 0):
+                    decision_log.append(nut_rep["summary_tr"])
             except Exception:
                 pass
 

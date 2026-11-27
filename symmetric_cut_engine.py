@@ -351,16 +351,17 @@ def apply_plane_specs_to_mold(
         safe_planes.append(parting_line_engine.CutPlaneSpec(origin=orig, normal=n, label=pl.label))
 
     gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
-    max_pieces = 64
+    max_pieces = 256
     cur_pieces: List[Any] = list(pieces)
 
     for pl in safe_planes:
+        # Check safety cap ONLY between planes — NEVER mid-plane (fixes partial-Y-cut bug in test kalıp model.blend!)
         if len(cur_pieces) >= max_pieces:
             break
         nxt_pieces: List[Any] = []
         for p_obj in cur_pieces:
             p_lo, p_hi = amo._aabb_world(p_obj)
-            if len(nxt_pieces) + len(cur_pieces) < max_pieces and _plane_intersects_aabb(pl.origin, pl.normal, p_lo, p_hi):
+            if _plane_intersects_aabb(pl.origin, pl.normal, p_lo, p_hi):
                 subs = _fast_bisect_split(p_obj, pl.origin, pl.normal, coll)
                 if subs:
                     old_m = p_obj.data
@@ -380,6 +381,7 @@ def apply_plane_specs_to_mold(
         p.name = f"EM_AutoMold_Part_{idx:02d}"
         p[amo.GROUP_UUID_PROP] = gid
         p["easymold_is_piece"] = True
+        p["easymold_obj_role"] = "MOLD_PART"
         p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
 
     # Update cut history & version number on collection

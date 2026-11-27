@@ -26,17 +26,22 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
+import bmesh
 import bpy
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from . import (
     animation_engine,
+    auto_mold_orchestrator as amo,
     demolding_engine,
+    mold_hardware_controller as mhc,
     printer_profiles,
     utils,
 )
 
 PASS = "PASS"
+CONDITIONAL = "CONDITIONAL"
 WARNING = "WARNING"
 FAIL = "FAIL"
 
@@ -87,11 +92,59 @@ class MoldQAReport:
 
 
 def _aabb(obj: Any) -> Tuple[Vector, Vector]:
-    cs = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
-    return (
-        Vector((min(p.x for p in cs), min(p.y for p in cs), min(p.z for p in cs))),
-        Vector((max(p.x for p in cs), max(p.y for p in cs), max(p.z for p in cs))),
-    )
+    return amo._aabb_world(obj)
+
+
+def _raycast_channel_mouth_open(
+    pieces: List[Any],
+    p_aabbs: List[Tuple[Vector, Vector]],
+    xy_x: float,
+    xy_y: float,
+    m_hi_z: float,
+) -> Tuple[bool, Optional[float]]:
+    """Stage 2 Real Raycast Check: cast straight down from above mold top onto actual baked meshes.
+    Returns (is_open, top_hit_z). A mouth is CLOSED if the ray hits the solid top face (within 1.0 mm of m_hi_z)."""
+    hits = []
+    for p, (plo, phi) in zip(pieces, p_aabbs):
+        if plo.x - 1.0 <= xy_x <= phi.x + 1.0 and plo.y - 1.0 <= xy_y <= phi.y + 1.0:
+            mw = amo._true_matrix_world(p)
+            inv = mw.inverted()
+            ro = inv @ Vector((xy_x, xy_y, m_hi_z + 25.0))
+            rd = (inv.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+            ok, loc, _n, _f = p.ray_cast(ro, rd)
+            if ok:
+                hits.append((mw @ loc).z)
+    if not hits:
+        return True, None
+    top_z = max(hits)
+    return (top_z < m_hi_z - 0.8), top_z
+
+
+def _measure_local_min_wall_mm(
+    source: Any,
+    m_lo: Vector,
+    m_hi: Vector,
+    *,
+    max_samples: int = 1200,
+) -> float:
+    """Stage 2 Real Local Wall Thickness: sample actual 3D vertices of `source` in world space
+    and measure minimum perpendicular distance to the 6 outer mold faces."""
+    if source is None or source.type != 'MESH' or len(source.data.vertices) == 0:
+        return 0.0
+    mw = amo._true_matrix_world(source)
+    n_v = len(source.data.vertices)
+    step = max(1, n_v // max_samples)
+    min_d = 1e9
+    for i in range(0, n_v, step):
+        pt = mw @ source.data.vertices[i].co
+        d = min(
+            pt.x - m_lo.x, m_hi.x - pt.x,
+            pt.y - m_lo.y, m_hi.y - pt.y,
+            pt.z - m_lo.z, m_hi.z - pt.z,
+        )
+        if d < min_d:
+            min_d = d
+    return float(min_d) if min_d < 1e8 else 0.0
 
 
 def estimate_bambu_a1_print(
@@ -209,18 +262,28 @@ def run_independent_mold_qa(
         f"Ürün hacmi={s_vol:.1f} mm³, oyulmuş boşluk={(box_vol - total_mold_vol):.1f} mm³"
     ))
 
-    # 4. Piece intersection / overlap sanity (check no giant duplicate identical AABBs)
+    # 4. Real Piece Intersection / Overlap Check (detects duplicate OR deep >5mm interior mesh overlap!)
     dup_overlap = 0
+    deep_overlap = 0
     for i in range(len(p_aabbs)):
+        lo_i, hi_i = p_aabbs[i]
         for j in range(i + 1, len(p_aabbs)):
-            lo_i, hi_i = p_aabbs[i]
             lo_j, hi_j = p_aabbs[j]
             if (lo_i - lo_j).length < 0.5 and (hi_i - hi_j).length < 0.5:
                 dup_overlap += 1
-    st4 = PASS if dup_overlap == 0 else FAIL
+                continue
+            ov_x = min(hi_i.x, hi_j.x) - max(lo_i.x, lo_j.x)
+            ov_y = min(hi_i.y, hi_j.y) - max(lo_i.y, lo_j.y)
+            ov_z = min(hi_i.z, hi_j.z) - max(lo_i.z, lo_j.z)
+            # Normal baked pins protrude <= 4.5 mm across a seam; > 6.5 mm on ALL 3 axes means deep piece penetration!
+            if ov_x > 6.5 and ov_y > 6.5 and ov_z > 6.5:
+                deep_overlap += 1
+    st4 = PASS if (dup_overlap == 0 and deep_overlap == 0) else (FAIL if dup_overlap > 0 else WARNING)
     checks.append(QACheckItem(
-        "piece_intersection", "Parça Kesişim Kontrolü", st4,
-        "Çakışan kopya parça yok." if dup_overlap == 0 else f"{dup_overlap} çift üst üste binen parça!"
+        "piece_intersection", "Gerçek Parça Kesişim Kontrolü", st4,
+        "Çakışan veya iç içe giren parça yok."
+        if (dup_overlap == 0 and deep_overlap == 0)
+        else f"Kopya çakışma={dup_overlap}, derin iç içe geçiş={deep_overlap}"
     ))
 
     # 5. Boolean success (no oversized/runaway blocks > model + 200mm)
@@ -241,39 +304,73 @@ def run_independent_mold_qa(
         "Tüm parçalar %100 manifold (0 açık kenar)." if not open_list else f"Açık kenarlar: {open_list}"
     ))
 
-    # 7. Registration pin matching (male + female socket pairs)
+    # 7. Real Registration Pin Matching + Pin<->Bolt Collision Check
     males = [o for o in pins if o.name.endswith("_Male")]
     sockets = [o for o in pins if o.name.endswith("_Socket")]
-    st7 = PASS if (len(males) >= 2 and len(males) == len(sockets)) else (WARNING if pins else FAIL)
+    hw_aud = mhc.audit_hardware_collisions(coll)
+    if len(males) >= 2 and len(males) == len(sockets) and hw_aud["pin_bolt"] == 0:
+        st7 = PASS
+    elif len(males) >= 1 and hw_aud["pin_bolt"] > 0:
+        st7 = WARNING
+    else:
+        st7 = WARNING if pins else FAIL
     checks.append(QACheckItem(
-        "pin_matching", "Hizalama Pimleri (Erkek/Dişi)", st7,
-        f"{len(males)} erkek + {len(sockets)} dişi konik pim eşleşmiş."
+        "pin_matching", "Hizalama Pimleri (Eşleşme & Çakışma)", st7,
+        f"{len(males)} erkek + {len(sockets)} dişi pim | Pim↔Cıvata çakışma={hw_aud['pin_bolt']}."
     ))
 
-    # 8. Bolts functional
-    st8 = PASS if len(bolts) >= 2 else (WARNING if len(pieces) == 1 else FAIL)
+    # 8. Real Bolts Functional + Bolt<->Bolt Collision + Full-Shaft BVH Cavity Clearance Check!
+    src_bvh = None
+    try:
+        bm_s = bmesh.new()
+        bm_s.from_mesh(source.data)
+        bm_s.transform(amo._true_matrix_world(source))
+        src_bvh = BVHTree.FromBMesh(bm_s)
+        bm_s.free()
+    except Exception:
+        src_bvh = None
+    cavity_hit_bolts = []
+    if src_bvh is not None:
+        for bo in bolts:
+            p0, p1, _ax = amo._bolt_segment_world(bo)
+            if not mhc.is_segment_clear_of_cavity(p0, p1, src_bvh, s_lo, s_hi, clearance=1.5, samples=11):
+                cavity_hit_bolts.append(bo.name)
+    if len(bolts) >= 2 and hw_aud["bolt_bolt"] == 0 and not cavity_hit_bolts:
+        st8 = PASS
+    elif len(bolts) >= 2 and (hw_aud["bolt_bolt"] > 0 or cavity_hit_bolts):
+        st8 = FAIL if cavity_hit_bolts else WARNING
+    else:
+        st8 = WARNING if len(pieces) == 1 else FAIL
     checks.append(QACheckItem(
-        "bolts_functional", "Sabitleme Cıvataları", st8,
-        f"{len(bolts)} adet ayrım eksenine dik cıvata yerleştirildi."
+        "bolts_functional", "Sabitleme Cıvataları (3B Çakışma & Boşluk)", st8,
+        f"{len(bolts)} cıvata | Cıvata↔Cıvata={hw_aud['bolt_bolt']}, modele temas={len(cavity_hit_bolts)}."
     ))
 
-    # 9. Pour channel continuous (reaches both cavity and outer top face)
+    # 9. Real Raycast Pour Channel Mouth-Open & Continuity Verification!
     pour_main = next((o for o in pours if o.name == "EM_Pour_01"), pours[0] if pours else None)
     if pour_main is not None:
         plo, phi = _aabb(pour_main)
+        pc = (plo + phi) * 0.5
         reaches_cav = plo.z <= s_hi.z + 0.5
         reaches_out = phi.z >= m_hi.z + 0.2
-        st9 = PASS if (reaches_cav and reaches_out) else FAIL
-        d9 = f"Dolum kanalı boşluk(Z={plo.z:.1f}) <-> dış yüzey(Z={phi.z:.1f} >= {m_hi.z:.1f})"
+        mouth_open, top_hit_z = _raycast_channel_mouth_open(pieces, p_aabbs, pc.x, pc.y, m_hi.z)
+        st9 = PASS if (reaches_cav and reaches_out and mouth_open) else FAIL
+        d9 = (
+            f"Dolum ağzı AÇIK (raycast Z={top_hit_z}, üst duvar={m_hi.z:.1f})"
+            if mouth_open and reaches_cav and reaches_out
+            else f"Dolum kanalı KAPALI/KOPUK (mouth_open={mouth_open}, top_hit={top_hit_z}, Z={plo.z:.1f}..{phi.z:.1f})"
+        )
     else:
         st9 = FAIL
         d9 = "Dolum kanalı bulunamadı."
-    checks.append(QACheckItem("pour_continuous", "Dolum Kanalı Bağlantısı", st9, d9))
+    checks.append(QACheckItem("pour_continuous", "Dolum Kanalı Gerçek Açıklık", st9, d9))
 
-    # 10. Air vents open to outside
+    # 10. Real Raycast Air Vents Open Verification!
     blind_vents = []
+    closed_vents = []
     for v in vents:
         vlo, vhi = _aabb(v)
+        vc = (vlo + vhi) * 0.5
         exits = (
             vhi.z >= m_hi.z + 0.2 or vlo.z <= m_lo.z - 0.2
             or vhi.x >= m_hi.x + 0.2 or vlo.x <= m_lo.x - 0.2
@@ -281,22 +378,24 @@ def run_independent_mold_qa(
         )
         if not exits:
             blind_vents.append(v.name)
-    st10 = PASS if (vents and not blind_vents) else FAIL
+        elif vhi.z >= m_hi.z + 0.2:
+            v_open, _vhit = _raycast_channel_mouth_open(pieces, p_aabbs, vc.x, vc.y, m_hi.z)
+            if not v_open:
+                closed_vents.append(v.name)
+    st10 = PASS if (vents and not blind_vents and not closed_vents) else FAIL
     checks.append(QACheckItem(
-        "vents_open", "Hava Kanalları Açıklığı", st10,
-        f"{len(vents)} hava kanalı dışarıya açık." if st10 == PASS else f"Kör/eksik hava kanalı: {blind_vents}"
+        "vents_open", "Hava Kanalları Gerçek Açıklık", st10,
+        f"{len(vents)}/{len(vents)} hava kanalı raycast ile dışarıya AÇIK."
+        if st10 == PASS
+        else f"Kör={blind_vents}, ağzı kapalı={closed_vents}"
     ))
 
-    # 11. Wall thickness (outer margin around product)
-    min_wall = min(
-        s_lo.x - m_lo.x, m_hi.x - s_hi.x,
-        s_lo.y - m_lo.y, m_hi.y - s_hi.y,
-        s_lo.z - m_lo.z, m_hi.z - s_hi.z,
-    )
+    # 11. Real Local Wall Thickness Measurement (sampled across source vertices -> outer mold faces)
+    min_wall = _measure_local_min_wall_mm(source, m_lo, m_hi)
     st11 = PASS if min_wall >= 3.0 else (WARNING if min_wall >= 1.5 else FAIL)
     checks.append(QACheckItem(
-        "wall_thickness", "Minimum Duvar Kalınlığı", st11,
-        f"Minimum dış duvar marjı={min_wall:.2f} mm"
+        "wall_thickness", "Yerel Minimum Duvar Kalınlığı", st11,
+        f"Gerçek yerel min duvar={min_wall:.2f} mm (önerilen >= 3.0 mm)"
     ))
 
     # 12. Demolding collision check (Stage 2 engine)

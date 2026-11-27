@@ -94,6 +94,7 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_dia.prop(props, "bolt_diameter", text="Cıvata Ø")
         r_dia.prop(props, "pin_diameter_mm", text="Pim Ø")
         r_dia.prop(props, "vent_diameter_mm", text="Hava Ø")
+        pbox.prop(props, "use_nut_pockets", text="Altıgen Somun Yuvası")
         pbox.prop(props, "sealing_type", text="Sızdırmazlık")
         if props.sealing_type != 'NONE':
             r_sl = pbox.row(align=True)
@@ -591,6 +592,7 @@ class VIEW3D_PT_easymold_mold(_SubPanel, bpy.types.Panel):
             col = box.column(align=True)
             col.prop(props, "bolt_diameter", text=tr("Bolt Diameter"))
             col.prop(props, "bolt_clearance", text=tr("Bolt Clearance"))
+            col.prop(props, "use_nut_pockets", text="Altıgen Somun Yuvası")
             if f['direct']:
                 col.prop(props, "bolt_count", text=tr("Bolts per Edge"))
         elif method == 'CLIP':

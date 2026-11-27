@@ -522,40 +522,64 @@ def build_top_3_candidates(
         )
         coll = bpy.data.collections.get(gen.collection_name) if gen.collection_name else None
         qa = mqa.run_independent_mold_qa(source, coll, props)
+        fail_ids = [c.check_id for c in qa.checks if c.status == mqa.FAIL]
         top3_reports.append({
             "rank": rank,
             "candidate_id": cand["candidate_id"],
             "strategy_family": cand["strategy_family"],
             "split_axis": cand["split_axis"],
             "target_parts": cand["target_parts"],
+            "margin_mm": cand["margin_mm"],
             "lightweight_score": cand["score"],
             "actual_pieces": gen.piece_count,
             "qa_status": qa.overall_status,
             "production_ready": qa.production_ready,
+            "fail_count": len(fail_ids),
+            "fail_checks": fail_ids,
             "bambu_a1": qa.bambu_a1_estimate,
             "elapsed_sec": round(time.monotonic() - t0, 3),
         })
-        # Memory hygiene between candidates: remove intermediate candidate collection (keep final #1)
-        if rank < len(chosen) and coll is not None:
+        # Memory hygiene between candidates: remove intermediate candidate collection (keep final winner)
+        if coll is not None:
             utils.delete_collection(coll)
 
-    # Rebuild #1 winner into active scene so the user immediately sees the best mold ready to inspect/revise!
-    if chosen:
-        best = chosen[0]
+    # Roadmap Stage 3 (Section 8): Strict Critical-FAIL Disqualification!
+    # A design with a critical QA FAIL can NEVER beat a production-ready passing design regardless of lightweight score!
+    top3_reports.sort(
+        key=lambda r: (
+            1 if r["production_ready"] else 0,
+            -int(r["fail_count"]),
+            float(r["lightweight_score"]),
+        ),
+        reverse=True,
+    )
+    for new_rank, rep in enumerate(top3_reports, 1):
+        rep["rank"] = new_rank
+
+    winner_rep = top3_reports[0] if top3_reports else None
+    if winner_rep is not None:
         if props is not None:
-            props.margin = float(best["margin_mm"])
-            props.split_axis = best["split_axis"]
-        amo.auto_generate_mold(source, context=ctx, target_parts=int(best["target_parts"]), bake_hardware=True)
+            props.margin = float(winner_rep["margin_mm"])
+            props.split_axis = winner_rep["split_axis"]
+        amo.auto_generate_mold(
+            source,
+            context=ctx,
+            target_parts=int(winner_rep["target_parts"]),
+            bake_hardware=True,
+        )
 
     return {
         "ok": True,
         "label": "GEOMETRIC_ANALYSIS_ESTIMATE (Non-FEA/Non-CFD)",
         "evaluated_25_count": len(ranked),
+        "winner_id": winner_rep["candidate_id"] if winner_rep else "",
+        "winner_production_ready": bool(winner_rep["production_ready"]) if winner_rep else False,
         "top3": top3_reports,
         "summary_tr": (
-            f"25 aday hafif analizle tarandı -> En iyi 3 strateji gerçek geometriyle simüle edildi. "
-            f"1. Sıra: {top3_reports[0]['candidate_id']} (Skor={top3_reports[0]['lightweight_score']}, QA={top3_reports[0]['qa_status']})."
-            if top3_reports else "Aday üretilemedi."
+            f"25 aday tarandı -> En iyi 3 gerçek geometriyle doğrulandı. "
+            f"Kazanan: {winner_rep['candidate_id']} (Skor={winner_rep['lightweight_score']}, "
+            f"QA={winner_rep['qa_status']}, Üretime Hazır={winner_rep['production_ready']})."
+            if winner_rep else "Aday üretilemedi."
         ),
     }
 

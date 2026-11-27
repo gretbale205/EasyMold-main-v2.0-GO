@@ -550,6 +550,91 @@ def apply_sealing_and_outer_marks(
     }
 
 
+def apply_hex_nut_pockets(
+    coll: Any,
+    *,
+    context: Any = None,
+) -> Dict[str, Any]:
+    """Roadmap Stage 4 (v2.4.0): Cut 6-sided hex nut/bolt-head counterbore pockets (`EM_Nut_*`)
+    at the outer exterior exit faces of through-bolts so M4/M5 nuts sit flush without spinning."""
+    ctx = context if context is not None else bpy.context
+    props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
+    if coll is None or (props is not None and not bool(getattr(props, "use_nut_pockets", True))):
+        return {"ok": True, "pockets_added": 0}
+
+    pieces = amo.get_group_pieces(coll)
+    bolts = [o for o in coll.objects if o.type == 'MESH' and o.name.startswith("EM_Bolt_")]
+    existing_nuts = [o for o in coll.objects if o.name.startswith("EM_Nut_")]
+    if not pieces or not bolts or existing_nuts:
+        return {"ok": True, "pockets_added": 0}
+
+    aabbs = [(p, *amo._aabb_world(p)) for p in pieces]
+    g_lo = Vector((min(a[1].x for a in aabbs), min(a[1].y for a in aabbs), min(a[1].z for a in aabbs)))
+    g_hi = Vector((max(a[2].x for a in aabbs), max(a[2].y for a in aabbs), max(a[2].z for a in aabbs)))
+    bolt_d = float(getattr(props, "bolt_diameter", 4.0)) if props is not None else 4.0
+    # Standard DIN 934 hex nut across-corners radius ≈ bolt_d * 0.92 + 0.3 mm print tolerance
+    hex_r = max(2.6, min(6.5, bolt_d * 0.92 + 0.3))
+    pocket_d = max(2.4, min(4.2, bolt_d * 0.72))
+    axis_vecs = [Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))]
+
+    touched = set()
+    pockets_added = 0
+    nut_seq = 1
+    for bo in bolts:
+        p0, p1, ax_i = amo._bolt_segment_world(bo)
+        u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
+        # Place hex pockets on both outer mold exit faces (g_lo[ax_i] and g_hi[ax_i]) if bolt reaches them
+        for end_pt, face_coord, inward_sign in ((p0, g_lo[ax_i], 1.0), (p1, g_hi[ax_i], -1.0)):
+            if abs(end_pt[ax_i] - face_coord) > 3.0:
+                continue
+            # Find the piece owning this outer face exit
+            hit_p = None
+            for p, plo, phi in aabbs:
+                if (plo[u_i] - 1.0 <= end_pt[u_i] <= phi[u_i] + 1.0) and (plo[v_i] - 1.0 <= end_pt[v_i] <= phi[v_i] + 1.0):
+                    p_face = plo[ax_i] if inward_sign > 0 else phi[ax_i]
+                    if abs(p_face - face_coord) < 1.5 and (phi[ax_i] - plo[ax_i]) >= pocket_d + 3.0:
+                        hit_p = p
+                        break
+            if hit_p is None:
+                continue
+            # Build 6-sided hex prism protruding +0.5 mm outside the wall and pocket_d inside
+            h_ext = pocket_d + 0.5
+            mesh = bpy.data.meshes.new(f"EM_Nut_{nut_seq:03d}")
+            bm = bmesh.new()
+            try:
+                bmesh.ops.create_cone(
+                    bm, cap_ends=True, cap_tris=False, segments=6,
+                    radius1=hex_r, radius2=hex_r, depth=h_ext,
+                )
+                bm.normal_update()
+                bm.to_mesh(mesh)
+            finally:
+                bm.free()
+            mesh.update()
+            n_obj = bpy.data.objects.new(f"EM_Nut_{nut_seq:03d}", mesh)
+            d_vec = axis_vecs[ax_i] * inward_sign
+            rot_m = Vector((0.0, 0.0, 1.0)).rotation_difference(d_vec).to_matrix().to_4x4()
+            ctr = end_pt.copy()
+            ctr[ax_i] = face_coord + inward_sign * ((pocket_d - 0.5) * 0.5)
+            n_obj.matrix_world = Matrix.Translation(ctr) @ rot_m
+            n_obj.display_type = 'WIRE'
+            n_obj.hide_viewport = True
+            n_obj.hide_render = True
+            n_obj["easymold_hardware_cutter"] = True
+            n_obj["easymold_obj_role"] = "FASTENING_HARDWARE"
+            coll.objects.link(n_obj)
+            mod = hit_p.modifiers.new(name=n_obj.name, type='BOOLEAN')
+            mod.operation = 'DIFFERENCE'
+            mod.object = n_obj
+            touched.add(hit_p)
+            pockets_added += 1
+            nut_seq += 1
+
+    if touched:
+        amo._bake_hardware_into_pieces(list(touched))
+    return {"ok": True, "pockets_added": pockets_added, "summary_tr": f"{pockets_added} adet altıgen somun yuvası açıldı."}
+
+
 def audit_hardware_collisions(
     coll: Any,
     *,

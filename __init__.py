@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Metadata lives in blender_manifest.toml (Blender extension format).
-__version__ = "2.0.0"
+__version__ = "2.5.0"
 bl_info = {
     "name": "EasyMold",
     "author": "Eddy Moncada Garcia",
-    "version": (2, 0, 0),
+    "version": (2, 5, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > EasyMold",
     "description": "Automated 3D-printable mold engineering, verification & multi-variant optimization",
@@ -67,6 +67,7 @@ if "bpy" in locals():
     importlib.reload(symmetric_cut_engine)
     importlib.reload(wireframe_draft_engine)
     importlib.reload(mold_revision_engine)
+    importlib.reload(mold_hardware_controller)
     importlib.reload(export)
     importlib.reload(utils)
     importlib.reload(properties)
@@ -91,6 +92,7 @@ else:
                    advanced_topology_analyzer, auto_mold_orchestrator, hole_manager, error_reporter,
                    mold_boolean_engine, draft_heatmap_engine, printer_profiles, mold_qa_validator,
                    mold_benchmark_suite, symmetric_cut_engine, wireframe_draft_engine, mold_revision_engine,
+                   mold_hardware_controller,
                    export, utils, properties, preview, operators, ui)
 
 # The built-in presets ship in presets/easymold/ (Blender's preset system finds them with the user's own).
