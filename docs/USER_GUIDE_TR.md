@@ -1,10 +1,10 @@
-# EasyMold Kullanıcı Kılavuzu (v2.5.0)
+# EasyMold Kullanıcı Kılavuzu (v3.0.0)
 
 EasyMold, 3D yazıcıda üretilecek fiziksel kalıpları (epoksi, alçı, mum vb. dökümler için) Blender 5.3+ üzerinde tasarlamak, fiziksel kalıptan çıkarma/çarpışma/sabitleme/sızdırmazlık/üretim kapısı doğrulamalarını gerçekleştirmek ve paylaşılabilir mühendislik raporu üretmek için geliştirilmiş bir eklentidir.
 
 ## Kurulum
 1. Blender **5.3.0** veya üzerini açın.
-2. `Edit → Preferences → Extensions / Add-ons → Install from Disk` menüsünden `easymold_v2.5.0.zip` paketini seçin.
+2. `Edit → Preferences → Extensions / Add-ons → Install from Disk` menüsünden `easymold_v3.0.0.zip` paketini seçin.
 3. Eklentiyi etkinleştirin; 3D Viewport yan panelinde (`N` tuşu) **EasyMold** sekmesi açılacaktır.
 
 ## Temel Akış

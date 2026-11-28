@@ -977,6 +977,17 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         description="Boydan boya sabitleme cıvatalarının dış çıkışlarına altıgen somun/cıvata başı yuvası açar",
         default=True,
     )
+    # --- Stage 27 (v2.6.0): Anti-Fragmentation & Sliver Consolidation ---
+    merge_sliver_pct: bpy.props.FloatProperty(
+        name="Küçük Parça Birleştirme (%)",
+        description="Toplam kalıp hacminin bu yüzdesinden küçük kırıntı parçaları en büyük komşusuyla birleştirir (0 = kapalı)",
+        default=2.0, min=0.0, max=15.0,
+    )
+    max_mold_parts: bpy.props.IntProperty(
+        name="Maks. Parça Hedefi",
+        description="Aşırı parçalanmayı önlemek için önerilen üst parça sayısı hedefi (2-128)",
+        default=16, min=2, max=128,
+    )
 
 
 def _on_layer_update(props, context):
@@ -1107,6 +1118,7 @@ _SCENE_REPORT_PROPS = (
     "easymold_last_clamp_report",
     "easymold_last_bending_report",
     "easymold_last_channel_collision_report",
+    "easymold_wizard_rec_action",
     "easymold_last_leak_report",
     "easymold_last_mech_suite_report",
     "easymold_last_export_gate",

@@ -1,5 +1,24 @@
 # Changelog — EasyMold
 
+## [3.0.0] — Major Stabilization & Production Release (Anti-Fragmentation, Crash-Proof Benchmark, Apply Recommendation, X-Ray/Mesh, Visual Assembly Guide)
+- **Full `v2.6.0`–`v2.8.0` Milestone Consolidation:** Verified across all 14 automated Blender 5.3.0 test suites including real add-on installation smoke test (`easymold_v3.0.0.zip`).
+- **Anti-Fragmentation & Storage Hygiene (`v2.6.0`):** Automatic sliver piece merging (`consolidate_sliver_pieces()`), smart pin seam budget (`>= 10 mm`), and 2-snapshot `EM_Version_*` pruning (fixes 147-piece puzzle fragmentation and 584 MB `.blend` bloat).
+- **Crash-Proof 25-Model Subprocess Benchmark & Clickable Recommendation Application (`v2.7.0`):** Each benchmark runs in an isolated background Blender process with per-model timeout watchdog and streaming JSON results; Easy Mode Advice Box now applies recommendations (`Öneriyi Uygula` / `Geri Al`) directly with automatic V-backup & QA re-check.
+- **X-Ray / Mesh Inspection Modes & Automated Visual HTML Assembly Guide (`v2.8.0`):** One-click `Normal`, `X-Ray`, `Mesh`, `Tel`, `X-Ray+Mesh` viewport modes + automatic mating adjacency graph (`A1 ↔ A2`), `montaj_kilavuzu.html`, `parca_listesi_bom.csv`, and `assembly_graph.json` on button click and Export.
+
+## [2.8.0] — X-Ray / Wireframe / Mesh View Controller & Automatic Visual HTML Assembly Guide
+- **Viewport Inspection Modes (`view_mode_controller.py`, `operators.py`, `ui.py`):** Added one-click `Normal`, `X-Ray`, `Mesh` (solid + wireframe), `Tel` (wireframe), and `X-Ray+Mesh` modes with automatic restoration of the user's original Blender viewport shading settings.
+- **Automatic HTML Assembly Guide & BOM CSV (`assembly_guide_engine.py`):** Builds real mating adjacency graphs (`A1 ↔ A2`), bottom-up assembly sequences, reverse disassembly orders, Excel-ready `parca_listesi_bom.csv`, and visual Turkish `montaj_kilavuzu.html` (both on 1-click button and automatically on Export).
+
+## [2.7.0] — Crash-Proof Subprocess 25-Benchmark & Clickable Apply Recommendation UI
+- **Isolated Subprocess Benchmark Runner (`mold_benchmark_suite.py`):** Each benchmark model now runs in its own background Blender child process with per-model timeout watchdog and streaming JSON output — zero user scene wiping and zero RAM blow-up across 25 tests.
+- **Clickable Apply Recommendation (`mold_revision_engine.py`, `operators.py`, `ui.py`):** Added `apply_recommendation()` + `EASYMOLD_OT_apply_recommendation` directly inside Easy Mode's Advice Box (`Öneriyi Uygula` + `Geri Al`) with automatic V-backup and post-QA re-verification.
+
+## [2.6.0] — Anti-Fragmentation (Sliver Merging), Version Snapshot Pruning & Smart Pin Budget
+- **Sliver Merging (`symmetric_cut_engine.py`):** Added `consolidate_sliver_pieces()` to merge tiny puzzle fragments (`< merge_sliver_pct%` volume or `< 7 mm` thick) into their largest touching neighbor via watertight `MANIFOLD`/`EXACT` UNION (`t1.blend`/`t3.blend` puzzle fix).
+- **Version Snapshot Pruning (`mold_revision_engine.py`):** Automatically keeps only the latest 2 `EM_Version_*` snapshots per mold UUID, eliminating the 584 MB `.blend` file bloat seen in `t3.blend`.
+- **Smart Pin Budget (`mold_revision_engine.py`):** Raised minimum seam area for pins (`>= 10×10 mm`, 2 pins for `>= 22 mm`) to eliminate excessive 350+ pin spam.
+
 ## [2.5.0] — Roadmap Stages 6 & 7: Complete Production Bundle, Turkish Assembly/Casting Guide & Final QA
 - **Easy Mode Production Export Bundle (`operators.py`):** `EASYMOLD_OT_wizard_export` now exports all printable mold pieces (including 9-piece & custom grid pieces) together with `mold_qa_report.json` (14-point independent QA + Bambu Lab A1 Combo estimate) and `montaj_ve_dokum_talimati.md` (Turkish assembly order, hardware BOM, OrcaSlicer/Bambu A1 print settings, and Epoxy/Plaster casting & demolding guide).
 

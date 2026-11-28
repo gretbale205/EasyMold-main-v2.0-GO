@@ -384,9 +384,18 @@ def apply_plane_specs_to_mold(
         p["easymold_obj_role"] = "MOLD_PART"
         p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
 
+    # v2.6.0 Anti-Fragmentation: Automatically merge tiny sliver crumbs into their largest touching neighbor!
+    props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
+    sliver_pct = float(getattr(props, "merge_sliver_pct", 2.0)) if props is not None else 2.0
+    merged_slivers = 0
+    if sliver_pct > 0.0 and len(new_pieces) > 2:
+        mres = consolidate_sliver_pieces(coll, min_vol_pct=sliver_pct, min_dim_mm=7.0)
+        merged_slivers = int(mres.get("merged_count", 0))
+        new_pieces = amo.get_group_pieces(coll)
+
     # Update cut history & version number on collection
     hist = json.loads(str(coll.get("easymold_cut_history", "[]")))
-    hist.append({"version": ver_num + 1, "planes_applied": [pl.label for pl in planes], "pieces_after": len(new_pieces)})
+    hist.append({"version": ver_num + 1, "planes_applied": [pl.label for pl in planes], "pieces_after": len(new_pieces), "merged_slivers": merged_slivers})
     coll["easymold_cut_history"] = json.dumps(hist)
     coll["easymold_version"] = ver_num + 1
 
@@ -402,14 +411,130 @@ def apply_plane_specs_to_mold(
             pass
 
     hw_msg = f", +{added_pins} pim, +{added_bolts} cıvata eklendi" if (added_pins or added_bolts) else ""
+    slv_msg = f", {merged_slivers} kırıntı birleştirildi" if merged_slivers else ""
     return {
         "ok": True,
         "version": ver_num + 1,
         "planes_applied": len(planes),
         "piece_count": len(new_pieces),
+        "merged_slivers": merged_slivers,
         "added_pins": added_pins,
         "added_bolts": added_bolts,
-        "summary_tr": f"Kesim uygulandı (V{ver_num + 1}): {len(planes)} düzlem -> {len(new_pieces)} parça{hw_msg}.",
+        "summary_tr": f"Kesim uygulandı (V{ver_num + 1}): {len(planes)} düzlem -> {len(new_pieces)} parça{slv_msg}{hw_msg}.",
+    }
+
+
+def consolidate_sliver_pieces(
+    coll: Any,
+    *,
+    min_vol_pct: float = 2.0,
+    min_dim_mm: float = 7.0,
+    max_parts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """v2.6.0 Anti-Fragmentation Engine: Merge tiny puzzle slivers (< min_vol_pct% or < min_dim_mm)
+    into their largest touching neighbor via watertight MANIFOLD/EXACT UNION!"""
+    if coll is None:
+        return {"ok": False, "merged_count": 0, "piece_count": 0, "summary_tr": "Kalıp koleksiyonu yok."}
+
+    from . import mold_boolean_engine
+    solvers = mold_boolean_engine._available_boolean_solvers()
+    try_solvers = [s for s in ('MANIFOLD', 'EXACT', 'FLOAT') if s in solvers] or ['EXACT']
+
+    merged_count = 0
+    for _pass in range(64):
+        pcs = amo.get_group_pieces(coll)
+        if len(pcs) <= 2:
+            break
+        info = []
+        tot_vol = 0.0
+        for p in pcs:
+            lo, hi = amo._aabb_world(p)
+            sz = hi - lo
+            vol = max(0.0, float(utils.mesh_volume(p.data)))
+            tot_vol += vol
+            info.append((vol, min(sz.x, sz.y, sz.z), p, lo, hi))
+        if tot_vol <= 1e-3:
+            break
+        avg_vol = tot_vol / float(len(pcs))
+        vol_thresh = min(tot_vol * (float(min_vol_pct) / 100.0), avg_vol * 0.25)
+        info.sort(key=lambda x: x[0])
+
+        # Find smallest piece that is a true sliver (thin < min_dim_mm, tiny < 2 cm³,
+        # or < 25% of average piece volume & < min_vol_pct% of total) OR exceeds max_parts budget
+        candidate = None
+        for vol, min_d, p, lo, hi in info:
+            is_sliver = (vol < vol_thresh) or (vol < 1500.0 and min_vol_pct > 0.0) or (min_d < float(min_dim_mm))
+            over_budget = (max_parts is not None and len(pcs) > int(max_parts))
+            if is_sliver or over_budget:
+                candidate = (vol, min_d, p, lo, hi)
+                break
+        if candidate is None:
+            break
+
+        c_vol, _cd, c_obj, c_lo, c_hi = candidate
+        # Find largest touching neighbor (AABB overlaps within 1.5 mm)
+        neighbors = []
+        for n_vol, _nd, n_obj, n_lo, n_hi in info:
+            if n_obj == c_obj:
+                continue
+            if amo._aabb_overlaps(c_lo, c_hi, n_lo, n_hi, pad=1.5):
+                neighbors.append((n_vol, n_obj))
+        if not neighbors:
+            break
+        neighbors.sort(key=lambda x: x[0], reverse=True)
+        target_obj = neighbors[0][1]
+
+        # Watertight Boolean UNION of c_obj into target_obj
+        pre_open = utils.open_edges(target_obj.data)
+        merged_ok = False
+        for slv in try_solvers:
+            mod = target_obj.modifiers.new(name="EM_MergeSliver", type='BOOLEAN')
+            mod.operation = 'UNION'
+            mod.object = c_obj
+            mod.solver = slv
+            try:
+                dg = bpy.context.evaluated_depsgraph_get()
+                ev = target_obj.evaluated_get(dg)
+                new_m = bpy.data.meshes.new_from_object(ev)
+                target_obj.modifiers.remove(mod)
+                if len(new_m.polygons) >= 4 and utils.mesh_volume(new_m) > utils.mesh_volume(target_obj.data) * 0.95:
+                    if pre_open == 0 and utils.open_edges(new_m) > 0:
+                        bpy.data.meshes.remove(new_m)
+                        continue
+                    old_m = target_obj.data
+                    target_obj.data = new_m
+                    new_m.name = old_m.name
+                    if old_m.users == 0:
+                        bpy.data.meshes.remove(old_m)
+                    old_cm = c_obj.data
+                    bpy.data.objects.remove(c_obj, do_unlink=True)
+                    if old_cm.users == 0:
+                        bpy.data.meshes.remove(old_cm)
+                    merged_count += 1
+                    merged_ok = True
+                    break
+                else:
+                    bpy.data.meshes.remove(new_m)
+            except Exception:
+                if mod.name in target_obj.modifiers:
+                    target_obj.modifiers.remove(mod)
+        if not merged_ok:
+            break
+
+    # Renumber remaining pieces cleanly
+    final_pcs = amo.get_group_pieces(coll)
+    gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
+    for idx, p in enumerate(final_pcs, 1):
+        p.name = f"EM_AutoMold_Part_{idx:02d}"
+        p[amo.GROUP_UUID_PROP] = gid
+        p["easymold_is_piece"] = True
+        p["easymold_obj_role"] = "MOLD_PART"
+
+    return {
+        "ok": True,
+        "merged_count": merged_count,
+        "piece_count": len(final_pcs),
+        "summary_tr": f"Parça optimizasyonu: {merged_count} küçük kırıntı parça komşusuyla birleştirildi -> {len(final_pcs)} sağlam parça.",
     }
 
 

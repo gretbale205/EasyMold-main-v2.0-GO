@@ -86,6 +86,14 @@ def save_mold_version(coll: Any, label: str = "auto") -> int:
         dup_o["easymold_orig_name"] = p.name
         dup_o.hide_viewport = True
         v_coll.objects.link(dup_o)
+
+    # v2.6.0 Memory Hygiene (t3.blend 584MB fix): Keep at most the latest 2 version snapshots per mold UUID!
+    vers = list_mold_versions(coll)
+    if len(vers) > 2:
+        for old_v in vers[:-2]:
+            old_c = bpy.data.collections.get(f"{VERSION_COLL_PREFIX}{gid}_V{old_v}")
+            if old_c is not None:
+                utils.delete_collection(old_c)
     return ver
 
 
@@ -329,7 +337,7 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                     continue
                 ov_u_lo, ov_u_hi = max(lo_a[u_i], lo_b[u_i]), min(hi_a[u_i], hi_b[u_i])
                 ov_v_lo, ov_v_hi = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
-                if (ov_u_hi - ov_u_lo) >= 6.0 and (ov_v_hi - ov_v_lo) >= 6.0:
+                if (ov_u_hi - ov_u_lo) >= 10.0 and (ov_v_hi - ov_v_lo) >= 10.0:
                     if is_ab and (not is_ba or abs(gap_ab) <= abs(gap_ba)):
                         seam_coord = (hi_a[ax_i] + lo_b[ax_i]) * 0.5
                         first_p, second_p = pa, pb
@@ -453,7 +461,7 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
             if abs(ec[ax_i] - seam_c) <= 5.0 and (u0 - 1.5 <= ec[u_i] <= u1 + 1.5) and (v0 - 1.5 <= ec[v_i] <= v1 + 1.5):
                 pins_on_seam.append(ec)
 
-        want_pins = 2 if max(ou, ov) >= 16.0 else 1
+        want_pins = 2 if max(ou, ov) >= 22.0 else 1
         # Male+Socket share same location so unique pins = len(pins_on_seam) // 2
         cur_unique = (len(pins_on_seam) + 1) // 2
         placed_pts = list(pins_on_seam)
@@ -576,6 +584,64 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
         "added_bolts": added_bolts,
         "still_broken": [],
         "summary_tr": f"Kalıp onarımı PASS (V{ver} yedeği): {len(pieces)} parça doğrulandı, {hw_msg}",
+    }
+
+
+def apply_recommendation(
+    action_type: str,
+    context: Any = None,
+    *,
+    source: Any = None,
+) -> Dict[str, Any]:
+    """v2.7.0 Direct Recommendation Execution Layer: converts any recommendation action_type
+    into real geometry execution with V-backup + post-QA verification!"""
+    ctx = context if context is not None else bpy.context
+    real_src = amo.resolve_real_source(ctx, source)
+    coll = amo.resolve_mold_group(context=ctx, source=real_src)
+    if coll is None:
+        return {"ok": False, "summary_tr": "Öneriyi uygulamak için aktif bir kalıp bulunamadı."}
+    if real_src is None:
+        sname = str(coll.get("easymold_source_name", ""))
+        real_src = bpy.data.objects.get(sname) if sname else None
+
+    act = str(action_type or "").upper()
+    ver_before = save_mold_version(coll, label=f"pre_rec_{act.lower()}")
+    props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
+    detail = ""
+
+    if act == "REDUCE_PART_COUNT":
+        max_p = int(getattr(props, "max_mold_parts", 16)) if props is not None else 16
+        slv = max(float(getattr(props, "merge_sliver_pct", 2.0)) if props is not None else 2.0, 3.0)
+        mres = symmetric_cut_engine.consolidate_sliver_pieces(coll, min_vol_pct=slv, min_dim_mm=8.0, max_parts=max_p)
+        detail = mres["summary_tr"]
+    elif act == "ADD_SYMMETRIC_DIAGONAL_CUT":
+        symmetric_cut_engine.auto_propose_diagonal_cuts(real_src, context=ctx)
+        cres = symmetric_cut_engine.apply_cut_tools_to_mold(context=ctx, source=real_src, remove_tools_after=True)
+        detail = cres["summary_tr"]
+    elif act in ("REPAIR_MANIFOLD", "OPTIMIZE_FASTENING"):
+        rres = auto_repair_mold(context=ctx, source=real_src)
+        detail = rres["summary_tr"]
+    elif act == "INCREASE_MARGIN":
+        if props is not None:
+            props.margin = min(float(props.margin) + 3.0, 25.0)
+        gen = amo.auto_generate_mold(real_src, context=ctx, bake_hardware=True)
+        detail = gen.summary_tr
+    elif act == "REBUILD_CHANNELS":
+        gen = amo.auto_generate_mold(real_src, context=ctx, bake_hardware=True)
+        detail = gen.summary_tr
+    else:
+        rres = auto_revise_mold(context=ctx, source=real_src, confirm=True)
+        detail = rres["summary_tr"]
+
+    coll_after = amo.resolve_mold_group(context=ctx, source=real_src)
+    qa_after = mqa.run_independent_mold_qa(real_src, coll_after, props)
+    return {
+        "ok": True,
+        "action_type": act,
+        "backup_version": ver_before,
+        "qa_status": qa_after.overall_status,
+        "production_ready": qa_after.production_ready,
+        "summary_tr": f"Öneri uygulandı ({act}, V{ver_before} yedeği): {detail} | Yeni QA={qa_after.overall_status}",
     }
 
 

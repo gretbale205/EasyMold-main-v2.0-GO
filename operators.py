@@ -10,7 +10,7 @@ from bl_operators.presets import AddPresetBase
 from bpy.app.handlers import persistent
 from mathutils import Vector
 
-from . import (advanced_topology_analyzer, animation_engine, auto_mold_orchestrator, backup_manager, best_design_simulator, channel_collision,
+from . import (advanced_topology_analyzer, animation_engine, assembly_guide_engine, auto_mold_orchestrator, backup_manager, best_design_simulator, channel_collision,
                clamping_analysis, collision_engine, cross_section_renderer, cut_optimizer,
                cutting_engine, demolding_engine, docs_generator, draft_heatmap_engine, error_reporter, export, export_gate,
                fastening_engine, feature_validation, hole_manager, i18n, leak_engine, manufacturing_bundle,
@@ -19,7 +19,7 @@ from . import (advanced_topology_analyzer, animation_engine, auto_mold_orchestra
                preview, printability_engine, printer_profiles, project_history_engine, release_manager,
                report_data_collector, report_html_renderer, report_pdf_exporter, scoring_engine, screenshot_capture,
                sealing_engine, stl_validation_engine, symmetric_cut_engine, system_verification, utils,
-               variant_generator, variant_report, variant_runner, vent_engine,
+               variant_generator, variant_report, variant_runner, vent_engine, view_mode_controller,
                wall_thickness_engine, wireframe_draft_engine)
 from .properties import EasyMoldProperties
 
@@ -2129,10 +2129,46 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
             source = bpy.data.objects.get(sname) if sname else None
         qa = mold_qa_validator.run_independent_mold_qa(source, coll, context.scene.easymold_props)
         recs = mold_revision_engine.generate_actionable_recommendations(source, qa)
+        # Also propose REDUCE_PART_COUNT if piece count exceeds user's max_mold_parts target!
+        max_p = int(getattr(context.scene.easymold_props, "max_mold_parts", 16))
+        pcs_now = auto_mold_orchestrator.get_group_pieces(coll) if coll is not None else []
+        if len(pcs_now) > max_p and not any(r.action_type == "REDUCE_PART_COUNT" for r in recs):
+            recs.insert(0, mold_revision_engine.ActionableRecommendation(
+                rec_id="REC_REDUCE_PARTS",
+                region="Parça Sayısı",
+                problem_tr=f"Kalıp {len(pcs_now)} parçaya bölünmüş (hedef <= {max_p}).",
+                action_tr="Küçük kırıntı parçaları komşularıyla birleştirerek parça sayısını azalt.",
+                expected_result_tr="Daha kolay montaj ve daha az birleşim hattı.",
+                risk_tr="Düşük; V-yedeği saklanır.",
+                action_type="REDUCE_PART_COUNT",
+            ))
         context.scene.easymold_wizard_short_status = qa.summary_tr
         context.scene.easymold_wizard_short_advice = recs[0].action_tr if recs else "Sorun yok — üretime hazır."
+        context.scene.easymold_wizard_rec_action = recs[0].action_type if recs else ""
         level = 'INFO' if qa.production_ready else 'WARNING'
         self.report({level}, qa.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_apply_recommendation(bpy.types.Operator):
+    bl_idname = "object.easymold_apply_recommendation"
+    bl_label = "Öneriyi Uygula"
+    bl_description = "Test sonucu üretilen somut öneriyi (V-yedeği alarak) doğrudan kalıba uygula ve tekrar doğrula"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    action_type: bpy.props.StringProperty(default="")
+
+    def execute(self, context):
+        act = self.action_type or getattr(context.scene, "easymold_wizard_rec_action", "")
+        if not act:
+            self.report({'WARNING'}, "Uygulanacak aktif bir öneri yok (önce Test Et'e basın).")
+            return {'CANCELLED'}
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = mold_revision_engine.apply_recommendation(act, context=context, source=source)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        if res.get("ok"):
+            context.scene.easymold_wizard_rec_action = ""
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
         return {'FINISHED'}
 
 
@@ -2165,6 +2201,49 @@ class EASYMOLD_OT_draft_add_axis_cut(bpy.types.Operator):
         res = wireframe_draft_engine.add_live_draft_cut(axis=self.axis, source=source, context=context)
         context.scene.easymold_wizard_short_status = res["summary_tr"]
         self.report({'INFO' if res["ok"] else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_set_view_mode(bpy.types.Operator):
+    bl_idname = "object.easymold_set_view_mode"
+    bl_label = "Görünüm Modu"
+    bl_description = "3D Viewport görünümünü Normal, X-Ray (saydam), Mesh (katı+tel) veya Tel Kafes moduna geçir"
+    bl_options = {'REGISTER'}
+
+    mode: bpy.props.EnumProperty(
+        items=[
+            ('NORMAL', "Normal", ""),
+            ('XRAY', "X-Ray", ""),
+            ('MESH', "Mesh", ""),
+            ('WIREFRAME', "Tel Kafes", ""),
+            ('XRAY_MESH', "X-Ray+Mesh", ""),
+        ],
+        default='XRAY',
+    )
+
+    def execute(self, context):
+        res = view_mode_controller.set_view_mode(context, mode=self.mode)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_export_assembly_guide(bpy.types.Operator):
+    bl_idname = "object.easymold_export_assembly_guide"
+    bl_label = "Montaj Kılavuzu (HTML/BOM)"
+    bl_description = "Aktif kalıp için adım adım görsel HTML montaj kılavuzu, parça grafiği ve Excel uyumlu BOM CSV oluştur"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if coll is None:
+            self.report({'WARNING'}, "Önce bir kalıp oluşturun.")
+            return {'CANCELLED'}
+        out_dir = os.path.join(_resolve_report_dir(context.scene), "easymold_assembly_guide")
+        res = assembly_guide_engine.export_assembly_guide(coll, out_dir, source=source, props=context.scene.easymold_props)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
         return {'FINISHED'}
 
 
@@ -2363,6 +2442,8 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             guide_path = os.path.join(folder, "montaj_ve_dokum_talimati.md")
             with open(guide_path, "w", encoding="utf-8") as gf:
                 gf.write("\n".join(guide_lines) + "\n")
+            # v2.8.0: Also export visual HTML Assembly Guide & Excel-ready BOM CSV!
+            assembly_guide_engine.export_assembly_guide(coll, folder, source=source, props=props)
         except Exception as exc:
             err_txt = error_reporter.format_error_report("WIZARD_EXPORT_FAILED", str(exc))
             vset = getattr(context.scene, "easymold_variant_settings", None)
@@ -2444,8 +2525,11 @@ classes = (
     EASYMOLD_OT_auto_revise_mold,
     EASYMOLD_OT_auto_repair_mold,
     EASYMOLD_OT_usability_test,
+    EASYMOLD_OT_apply_recommendation,
     EASYMOLD_OT_restore_mold_version,
     EASYMOLD_OT_draft_add_axis_cut,
+    EASYMOLD_OT_set_view_mode,
+    EASYMOLD_OT_export_assembly_guide,
     EASYMOLD_OT_wizard_print_layout,
     EASYMOLD_OT_wizard_animation,
     EASYMOLD_OT_wizard_generate,

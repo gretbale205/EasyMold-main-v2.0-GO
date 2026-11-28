@@ -11,9 +11,12 @@ Validator on each, and saves every test mold into its own dedicated directory
 (`.blend`, printable `.stl` files, and `qa_report.json`) plus a master summary report.
 """
 from dataclasses import dataclass, field
+import gc
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -227,15 +230,99 @@ BENCHMARK_SPECS: List[Tuple[str, Callable[[], Any], str, str, str]] = [
 ]
 
 
+def run_single_benchmark_spec(
+    spec_id: str,
+    out_root: str,
+    *,
+    save_blend: bool = True,
+    export_stl: bool = True,
+) -> Dict[str, Any]:
+    """Execute exactly ONE benchmark spec in-process (designed to be called inside an isolated child Blender process)."""
+    spec = next((s for s in BENCHMARK_SPECS if s[0] == spec_id), None)
+    if spec is None:
+        return {"spec_id": spec_id, "gen_status": FAIL, "qa_status": FAIL, "production_ready": False, "fail_checks": ["UNKNOWN_SPEC"], "elapsed_sec": 0.0}
+    spec_id, builder_fn, cast_preset, printer_prof, part_cnt = spec
+    item_dir = os.path.join(out_root, spec_id)
+    os.makedirs(item_dir, exist_ok=True)
+    t0 = time.monotonic()
+    try:
+        src = builder_fn()
+        bpy.context.view_layer.objects.active = src
+        src.select_set(True)
+        props = bpy.context.scene.easymold_props
+        props.wizard_cast_preset = cast_preset
+        props.wizard_printer_profile = printer_prof
+        props.wizard_part_count = part_cnt
+
+        sem = ata.analyze_model_semantic(src)
+        gen = amo.auto_generate_mold(src, context=bpy.context, semantic_report=sem, bake_hardware=True)
+        coll = bpy.data.collections.get(gen.collection_name) if gen.collection_name else None
+        qa = mqa.run_independent_mold_qa(src, coll, props, filament="PETG")
+
+        stl_files: List[str] = []
+        if export_stl and coll is not None:
+            pieces = amo.get_group_pieces(coll)
+            if pieces:
+                stl_dir = os.path.join(item_dir, "stl")
+                paths, _info = export.export_pieces(pieces, stl_dir, "STL", spec_id)
+                stl_files = [os.path.basename(p) for p in paths]
+
+        blend_path = ""
+        if save_blend:
+            blend_path = os.path.join(item_dir, f"{spec_id}.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=blend_path, copy=True)
+
+        elapsed = round(time.monotonic() - t0, 3)
+        fail_checks = [c.check_id for c in qa.checks if c.status == mqa.FAIL]
+        warn_checks = [c.check_id for c in qa.checks if c.status == mqa.WARNING]
+        rec = {
+            "spec_id": spec_id,
+            "cast_preset": cast_preset,
+            "printer_profile": printer_prof,
+            "requested_parts": part_cnt,
+            "actual_pieces": gen.piece_count,
+            "gen_status": gen.status,
+            "qa_status": qa.overall_status,
+            "production_ready": qa.production_ready,
+            "fail_checks": fail_checks,
+            "warn_checks": warn_checks,
+            "bambu_a1": qa.bambu_a1_estimate,
+            "stl_count": len(stl_files),
+            "blend_saved": bool(blend_path and os.path.isfile(blend_path)),
+            "elapsed_sec": elapsed,
+        }
+        with open(os.path.join(item_dir, "qa_report.json"), "w", encoding="utf-8") as fh:
+            json.dump({"record": rec, "qa": qa.to_dict(), "gen": gen.to_dict()}, fh, indent=2, ensure_ascii=False)
+        return rec
+    except Exception as exc:
+        rec = {
+            "spec_id": spec_id,
+            "gen_status": FAIL,
+            "qa_status": FAIL,
+            "production_ready": False,
+            "fail_checks": ["EXCEPTION"],
+            "error": str(exc),
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+        }
+        with open(os.path.join(item_dir, "qa_report.json"), "w", encoding="utf-8") as fh:
+            json.dump({"record": rec}, fh, indent=2, ensure_ascii=False)
+        return rec
+    finally:
+        gc.collect()
+
+
 def run_benchmark_suite(
     output_dir: Optional[str] = None,
     *,
     count: int = 25,
     save_blend: bool = True,
     export_stl: bool = True,
+    isolated_subprocesses: bool = True,
+    per_model_timeout_sec: int = 120,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Generate `count` (1..25) diverse test molds, run 14-point QA on each, and save separately."""
+    """Generate `count` (1..25) diverse test molds in ISOLATED child Blender processes (v2.7.0).
+    Never wipes the user's open Blender scene and never accumulates RAM across models!"""
     out_root = output_dir if output_dir else os.path.join(tempfile.gettempdir(), "easymold_benchmark_25")
     os.makedirs(out_root, exist_ok=True)
 
@@ -243,91 +330,61 @@ def run_benchmark_suite(
     results: List[Dict[str, Any]] = []
     t_all = time.monotonic()
 
-    for idx, (spec_id, builder_fn, cast_preset, printer_prof, part_cnt) in enumerate(specs, 1):
+    blender_exe = getattr(bpy.app, "binary_path", "") or ""
+    use_sub = bool(isolated_subprocesses and blender_exe and os.path.isfile(blender_exe))
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+
+    for idx, (spec_id, _builder_fn, _cast_preset, _printer_prof, _part_cnt) in enumerate(specs, 1):
         if progress_callback is not None:
             progress_callback(idx, len(specs), f"[{idx}/{len(specs)}] {spec_id}")
 
-        # Isolate each test in a fresh scene
-        bpy.ops.wm.read_factory_settings(use_empty=True)
-        from . import register as em_register, unregister as em_unregister
-        try:
-            em_unregister()
-        except Exception:
-            pass
-        em_register()
-
-        item_dir = os.path.join(out_root, spec_id)
-        os.makedirs(item_dir, exist_ok=True)
-        t0 = time.monotonic()
-
-        try:
-            src = builder_fn()
-            bpy.context.view_layer.objects.active = src
-            src.select_set(True)
-
-            props = bpy.context.scene.easymold_props
-            props.wizard_cast_preset = cast_preset
-            props.wizard_printer_profile = printer_prof
-            props.wizard_part_count = part_cnt
-
-            sem = ata.analyze_model_semantic(src)
-            gen = amo.auto_generate_mold(src, context=bpy.context, semantic_report=sem)
-            coll = bpy.data.collections.get(gen.collection_name) if gen.collection_name else None
-            qa = mqa.run_independent_mold_qa(src, coll, props, filament="PETG")
-
-            stl_files: List[str] = []
-            if export_stl and coll is not None:
-                pieces = [
-                    o for o in coll.objects
-                    if o.type == 'MESH' and (
-                        o.name.startswith("EM_AutoMold_Part_")
-                        or o.name.startswith("EM_AutoMold_Core_")
-                        or o.get("easymold_tier") is not None
-                    )
-                ]
-                if pieces:
-                    stl_dir = os.path.join(item_dir, "stl")
-                    paths, _info = export.export_pieces(pieces, stl_dir, "STL", spec_id)
-                    stl_files = [os.path.basename(p) for p in paths]
-
-            blend_path = ""
-            if save_blend:
-                blend_path = os.path.join(item_dir, f"{spec_id}.blend")
-                bpy.ops.wm.save_as_mainfile(filepath=blend_path, copy=True)
-
-            elapsed = round(time.monotonic() - t0, 3)
-            fail_checks = [c.check_id for c in qa.checks if c.status == mqa.FAIL]
-            warn_checks = [c.check_id for c in qa.checks if c.status == mqa.WARNING]
-            rec = {
-                "spec_id": spec_id,
-                "cast_preset": cast_preset,
-                "printer_profile": printer_prof,
-                "requested_parts": part_cnt,
-                "actual_pieces": gen.piece_count,
-                "gen_status": gen.status,
-                "qa_status": qa.overall_status,
-                "production_ready": qa.production_ready,
-                "fail_checks": fail_checks,
-                "warn_checks": warn_checks,
-                "bambu_a1": qa.bambu_a1_estimate,
-                "stl_count": len(stl_files),
-                "blend_saved": bool(blend_path and os.path.isfile(blend_path)),
-                "elapsed_sec": elapsed,
-            }
-            with open(os.path.join(item_dir, "qa_report.json"), "w", encoding="utf-8") as fh:
-                json.dump({"record": rec, "qa": qa.to_dict(), "gen": gen.to_dict()}, fh, indent=2, ensure_ascii=False)
-            results.append(rec)
-
-        except Exception as exc:
-            results.append({
-                "spec_id": spec_id,
-                "gen_status": FAIL,
-                "qa_status": FAIL,
-                "production_ready": False,
-                "fail_checks": ["EXCEPTION"],
-                "error": str(exc),
-                "elapsed_sec": round(time.monotonic() - t0, 3),
-            })
+        if use_sub:
+            item_dir = os.path.join(out_root, spec_id)
+            os.makedirs(item_dir, exist_ok=True)
+            worker_code = (
+                "import importlib.util, os, sys\n"
+                f"repo = {repo_dir!r}\n"
+                "spec = importlib.util.spec_from_file_location('easymold', os.path.join(repo, '__init__.py'), submodule_search_locations=[repo])\n"
+                "em = importlib.util.module_from_spec(spec); sys.modules['easymold'] = em; spec.loader.exec_module(em); em.register()\n"
+                f"em.mold_benchmark_suite.run_single_benchmark_spec({spec_id!r}, {out_root!r}, save_blend={bool(save_blend)!r}, export_stl={bool(export_stl)!r})\n"
+            )
+            t0 = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    [blender_exe, "--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", worker_code],
+                    capture_output=True,
+                    text=True,
+                    timeout=int(per_model_timeout_sec),
+                )
+                rep_p = os.path.join(item_dir, "qa_report.json")
+                if proc.returncode == 0 and os.path.isfile(rep_p):
+                    data = json.load(open(rep_p, encoding="utf-8"))
+                    results.append(data.get("record", {"spec_id": spec_id, "qa_status": FAIL, "production_ready": False}))
+                else:
+                    results.append({
+                        "spec_id": spec_id,
+                        "gen_status": "CRASHED",
+                        "qa_status": "CRASHED",
+                        "production_ready": False,
+                        "fail_checks": [f"EXIT_{proc.returncode}"],
+                        "error": (proc.stderr or proc.stdout or "")[-300:],
+                        "elapsed_sec": round(time.monotonic() - t0, 3),
+                    })
+            except subprocess.TimeoutExpired:
+                results.append({
+                    "spec_id": spec_id,
+                    "gen_status": "TIMEOUT",
+                    "qa_status": "TIMEOUT",
+                    "production_ready": False,
+                    "fail_checks": ["TIMEOUT"],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                })
+        else:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            from . import register as em_register
+            if not hasattr(bpy.context.scene, "easymold_props"):
+                em_register()
+            results.append(run_single_benchmark_spec(spec_id, out_root, save_blend=save_blend, export_stl=export_stl))
 
     total_sec = round(time.monotonic() - t_all, 2)
     ready_count = sum(1 for r in results if r.get("production_ready"))

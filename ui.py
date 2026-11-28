@@ -95,6 +95,9 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_dia.prop(props, "pin_diameter_mm", text="Pim Ø")
         r_dia.prop(props, "vent_diameter_mm", text="Hava Ø")
         pbox.prop(props, "use_nut_pockets", text="Altıgen Somun Yuvası")
+        r_opt = pbox.row(align=True)
+        r_opt.prop(props, "merge_sliver_pct", text="Kırıntı %")
+        r_opt.prop(props, "max_mold_parts", text="Maks Parça")
         pbox.prop(props, "sealing_type", text="Sızdırmazlık")
         if props.sealing_type != 'NONE':
             r_sl = pbox.row(align=True)
@@ -156,6 +159,16 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_bed.operator("object.easymold_wizard_print_layout", text="Yatay Diz (Baskı)", icon='MESH_GRID').arrange = True
         r_bed.operator("object.easymold_wizard_print_layout", text="Montaja Dön", icon='LOOP_BACK').arrange = False
 
+        # v2.8.0: X-Ray / Mesh / Wireframe View Controls + HTML Assembly Guide right in Easy Mode!
+        r_view = layout.row(align=True)
+        r_view.operator("object.easymold_set_view_mode", text="Normal", icon='SHADING_SOLID').mode = 'NORMAL'
+        r_view.operator("object.easymold_set_view_mode", text="X-Ray", icon='XRAY').mode = 'XRAY'
+        r_view.operator("object.easymold_set_view_mode", text="Mesh", icon='SHADING_WIRE').mode = 'MESH'
+        r_view.operator("object.easymold_set_view_mode", text="Tel", icon='MESH_DATA').mode = 'WIREFRAME'
+
+        r_guide = layout.row(align=True)
+        r_guide.operator("object.easymold_export_assembly_guide", text="Montaj Kılavuzu (HTML + BOM)", icon='HELP')
+
         r_anim = layout.row(align=True)
         r_anim.scale_y = 1.15
         r_anim.operator("object.easymold_wizard_animation", text="Kurulum / Ayırma Animasyonu", icon='ACTION').mode = 'CYCLE'
@@ -177,6 +190,11 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         if short_adv:
             abox = layout.box()
             _wrap_label(abox, f"Öneri: {short_adv[:120]}", icon='LIGHT', width=36)
+            rec_act = getattr(scene, "easymold_wizard_rec_action", "")
+            if rec_act:
+                r_rec = abox.row(align=True)
+                r_rec.operator("object.easymold_apply_recommendation", text="Öneriyi Uygula", icon='CHECKMARK').action_type = rec_act
+                r_rec.operator("object.easymold_restore_mold_version", text="Geri Al", icon='LOOP_BACK')
 
         # Inline Error Reporter actions if wizard encountered an error
         if vset is not None and vset.last_error_report_text:
