@@ -148,26 +148,41 @@ def restore_mold_version(coll: Any, version_num: int) -> Dict[str, Any]:
 def generate_actionable_recommendations(
     source: Any,
     qa_report: Optional[mqa.MoldQAReport] = None,
+    *,
+    coll: Any = None,
 ) -> List[ActionableRecommendation]:
-    """Generate concrete, region-specific, executable engineering recommendations (FAZ 6)."""
+    """Generate concrete, region-specific, NON-REPEATING executable engineering recommendations (v4.1.0).
+    Filters out actions already in `coll['easymold_tried_fixes']` and prioritizes real QA FAILs first!
+    """
+    import json as _json
     recs: List[ActionableRecommendation] = []
-    if source is not None and getattr(source, "type", None) == "MESH":
-        drep = draft_heatmap_engine.analyze_draft_and_silhouette(source, pull_axis="Z", paint=False)
-        if drep.undercut_ratio > 0.08 or drep.needs_stepped_parting:
-            recs.append(ActionableRecommendation(
-                rec_id="REC_DIAG_CUT",
-                region="Kanat / Çıkıntı & Ters Açı Bölgesi",
-                problem_tr=f"Modelde %{drep.undercut_ratio*100:.1f} ters açı (kademe={drep.silhouette_span_mm:.1f} mm) çıkarılmayı engelliyor.",
-                action_tr="Çıkıntı kökünden 35° açılı simetrik çapraz kesim uygula ve konik pim ekle.",
-                expected_result_tr="Ters açılı bölgenin ana gövdeden bağımsız ve hasarsız çıkarılması.",
-                risk_tr="Parça sayısı +2 artar; ek birleşim hattı oluşur.",
-                action_type="ADD_SYMMETRIC_DIAGONAL_CUT",
-            ))
+    if coll is None and qa_report is not None and getattr(qa_report, "collection_name", ""):
+        coll = bpy.data.collections.get(qa_report.collection_name)
+    tried_set = set()
+    if coll is not None:
+        try:
+            tried_set = set(_json.loads(str(coll.get("easymold_tried_fixes", "[]"))))
+        except Exception:
+            tried_set = set()
+
+    def _add(rec: ActionableRecommendation) -> None:
+        if rec.action_type not in tried_set and not any(r.action_type == rec.action_type for r in recs):
+            recs.append(rec)
 
     if qa_report is not None:
         fail_ids = {c.check_id for c in qa_report.checks if c.status == mqa.FAIL}
+        if "piece_intersection" in fail_ids or "cavity_enclosure_3d" in fail_ids:
+            _add(ActionableRecommendation(
+                rec_id="REC_FIX_OVERLAP_OPTIMIZE",
+                region="Çakışan veya Eksik Kalıp Parçaları",
+                problem_tr="Kalıp parçalarında BVH çakışması veya eksik blok bölgesi tespit edildi.",
+                action_tr="Çakışan/bozuk parçaları temizleyip En Az Parçayla Akıllı Optimizasyon (2→4→Lokal Kesim) uygula.",
+                expected_result_tr="Çakışmasız, eksiksiz, su geçirmez (manifold) kalıp parçaları.",
+                risk_tr="Mevcut kalıp V-yedeği alınarak yeniden optimize edilir.",
+                action_type="OPTIMIZE_MIN_DEMOLDABLE",
+            ))
         if "manifold_check" in fail_ids or "piece_integrity" in fail_ids:
-            recs.append(ActionableRecommendation(
+            _add(ActionableRecommendation(
                 rec_id="REC_REPAIR_MESH",
                 region="Kalıp Parçası Yüzeyleri",
                 problem_tr="Kalıp parçalarında açık kenar (non-manifold) veya bozuk yüzey tespit edildi.",
@@ -176,8 +191,17 @@ def generate_actionable_recommendations(
                 risk_tr="Çok ince detaylarda küçük yüzey yumuşaması olabilir (önce otomatik yedek alınır).",
                 action_type="REPAIR_MANIFOLD",
             ))
-        if "demold_collision" in fail_ids and not any(r.action_type == "ADD_SYMMETRIC_DIAGONAL_CUT" for r in recs):
-            recs.append(ActionableRecommendation(
+        if "demold_collision" in fail_ids or "assembly_order" in fail_ids:
+            _add(ActionableRecommendation(
+                rec_id="REC_MIN_OPT_DEMOLD",
+                region="Kilitlenen Kalıp Bölgesi",
+                problem_tr="Mevcut parça düzeninde kilitlenen/çarpışan parçalar var.",
+                action_tr="Yalnızca kilitlenen bölgeye lokal kesim uygulayarak (2→4→Lokal) çıkarılabilirliği aç.",
+                expected_result_tr="Kilitli parçaların çarpışmasız çıkarılması.",
+                risk_tr="Faydasız kesimler otomatik geri alınır; V-yedeği saklanır.",
+                action_type="OPTIMIZE_MIN_DEMOLDABLE",
+            ))
+            _add(ActionableRecommendation(
                 rec_id="REC_SPLIT_MORE",
                 region="Kilitlenen Kalıp Yarıları",
                 problem_tr="Mevcut parça sayısıyla söküm sırasında geometrik çarpışma oluşuyor.",
@@ -186,16 +210,41 @@ def generate_actionable_recommendations(
                 risk_tr="Montaj süresi hafif artar.",
                 action_type="ADD_SYMMETRIC_DIAGONAL_CUT",
             ))
-        if "pour_continuous" in fail_ids or "vents_open" in fail_ids or "pin_matching" in fail_ids:
-            recs.append(ActionableRecommendation(
+        if "pour_continuous" in fail_ids or "vents_open" in fail_ids or "pin_matching" in fail_ids or "bolts_functional" in fail_ids:
+            _add(ActionableRecommendation(
                 rec_id="REC_REBUILD_HW",
                 region="Dolum / Hava Kanalı & Pim Bağlantıları",
-                problem_tr="Dolum/hava kanalı veya pim bağlantısında kopukluk/eksiklik var.",
+                problem_tr="Dolum/hava kanalı veya pim/cıvata bağlantısında kopukluk/eksiklik var.",
                 action_tr="Kalıbı güncel profille yeniden oluşturarak dışa açık kanal ve konik pim yerleştir.",
                 expected_result_tr="Kesintisiz döküm akışı ve hava tahliyesi.",
-                risk_tr="Düşük; mevcut sürüm V1 yedeğinde saklanır.",
+                risk_tr="Düşük; mevcut sürüm yedeğinde saklanır.",
                 action_type="REBUILD_CHANNELS",
             ))
+        if "wall_thickness" in fail_ids:
+            _add(ActionableRecommendation(
+                rec_id="REC_INC_MARGIN",
+                region="İnce Kalıp Duvarı",
+                problem_tr="Minimum kalıp duvar kalınlığı yetersiz.",
+                action_tr="Kalıp et kalınlığını (margin) +3 mm artırarak yeniden oluştur.",
+                expected_result_tr="Kırılmayan sağlam kalıp duvarları.",
+                risk_tr="Filament kullanımı hafif artar.",
+                action_type="INCREASE_MARGIN",
+            ))
+
+    # Only fall back to static source-model undercut hint when no QA-driven recommendation was added AND not yet tried
+    if not recs and (qa_report is None or not qa_report.production_ready):
+        if source is not None and getattr(source, "type", None) == "MESH":
+            drep = draft_heatmap_engine.analyze_draft_and_silhouette(source, pull_axis="Z", paint=False)
+            if drep.undercut_ratio > 0.08 or drep.needs_stepped_parting:
+                _add(ActionableRecommendation(
+                    rec_id="REC_DIAG_CUT",
+                    region="Kanat / Çıkıntı & Ters Açı Bölgesi",
+                    problem_tr=f"Modelde %{drep.undercut_ratio*100:.1f} ters açı (kademe={drep.silhouette_span_mm:.1f} mm) çıkarılmayı engelliyor.",
+                    action_tr="Çıkıntı kökünden 35° açılı simetrik çapraz kesim uygula ve konik pim ekle.",
+                    expected_result_tr="Ters açılı bölgenin ana gövdeden bağımsız ve hasarsız çıkarılması.",
+                    risk_tr="Parça sayısı +2 artar; ek birleşim hattı oluşur.",
+                    action_type="ADD_SYMMETRIC_DIAGONAL_CUT",
+                ))
     return recs
 
 
@@ -609,7 +658,10 @@ def apply_recommendation(
     props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
     detail = ""
 
-    if act == "REDUCE_PART_COUNT":
+    if act == "OPTIMIZE_MIN_DEMOLDABLE":
+        ores = amo.optimize_minimum_demoldable_mold(real_src, context=ctx, max_local_cuts=3, bake_hardware=True)
+        detail = ores["summary_tr"]
+    elif act == "REDUCE_PART_COUNT":
         max_p = int(getattr(props, "max_mold_parts", 16)) if props is not None else 16
         slv = max(float(getattr(props, "merge_sliver_pct", 2.0)) if props is not None else 2.0, 3.0)
         mres = symmetric_cut_engine.consolidate_sliver_pieces(coll, min_vol_pct=slv, min_dim_mm=8.0, max_parts=max_p)
@@ -635,6 +687,13 @@ def apply_recommendation(
 
     coll_after = amo.resolve_mold_group(context=ctx, source=real_src)
     qa_after = mqa.run_independent_mold_qa(real_src, coll_after, props)
+    # v3.9.0: Persist tried action in collection memory so we never suggest/repeat the same failed fix!
+    if coll_after is not None:
+        import json as _json
+        tried = _json.loads(str(coll_after.get("easymold_tried_fixes", "[]")))
+        if act not in tried:
+            tried.append(act)
+            coll_after["easymold_tried_fixes"] = _json.dumps(tried)
     return {
         "ok": True,
         "action_type": act,

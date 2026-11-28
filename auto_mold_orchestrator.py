@@ -704,7 +704,10 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                 joined_o.matrix_world = _true_matrix_world(p_obj)
                 bpy.context.scene.collection.objects.link(joined_o)
                 pre_lo, pre_hi = _aabb_world(p_obj)
+                pre_sz = pre_hi - pre_lo
+                pre_vol = max(0.0, float(utils.mesh_volume(p_obj.data)))
                 pre_open = utils.open_edges(p_obj.data)
+                batch_ok = False
                 try:
                     solvers = mold_boolean_engine._available_boolean_solvers()
                     try_solvers = []
@@ -719,40 +722,73 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                     if not try_solvers:
                         try_solvers.append('EXACT')
 
-                    for slv in try_solvers:
-                        mod = p_obj.modifiers.new(name=f"EM_Bake_{op_name}", type='BOOLEAN')
-                        mod.operation = op_name
-                        mod.object = joined_o
-                        mod.solver = slv
-                        dg = bpy.context.evaluated_depsgraph_get()
-                        eval_obj = p_obj.evaluated_get(dg)
-                        new_m = bpy.data.meshes.new_from_object(eval_obj)
-                        p_obj.modifiers.remove(mod)
-                        if len(new_m.polygons) == 0:
-                            bpy.data.meshes.remove(new_m)
-                            continue
-                        if pre_open == 0 and utils.open_edges(new_m) > 0:
-                            bpy.data.meshes.remove(new_m)
-                            continue
-                        tmp_o = bpy.data.objects.new("_tmp_aabb_chk", new_m)
-                        tmp_o.matrix_world = p_obj.matrix_world.copy()
-                        n_lo, n_hi = _aabb_world(tmp_o)
-                        bpy.data.objects.remove(tmp_o, do_unlink=True)
-                        pad_lim = 6.0 if op_name == 'UNION' else 1.5
-                        bloated = (
-                            n_lo.x < pre_lo.x - pad_lim or n_lo.y < pre_lo.y - pad_lim or n_lo.z < pre_lo.z - pad_lim
-                            or n_hi.x > pre_hi.x + pad_lim or n_hi.y > pre_hi.y + pad_lim or n_hi.z > pre_hi.z + pad_lim
-                        )
-                        if bloated:
-                            bpy.data.meshes.remove(new_m)
-                            continue
-                        old_m = p_obj.data
-                        p_obj.data = new_m
-                        new_m.name = old_m.name
-                        if old_m.users == 0:
-                            bpy.data.meshes.remove(old_m)
+                    def _try_apply_obj(cutter_obj: Any, jitter_vec: Optional[Vector] = None) -> bool:
+                        orig_mw = cutter_obj.matrix_world.copy()
+                        if jitter_vec is not None:
+                            cutter_obj.matrix_world = Matrix.Translation(jitter_vec) @ orig_mw
+                        try:
+                            for slv in try_solvers:
+                                mod = p_obj.modifiers.new(name=f"EM_Bake_{op_name}", type='BOOLEAN')
+                                mod.operation = op_name
+                                mod.object = cutter_obj
+                                mod.solver = slv
+                                dg = bpy.context.evaluated_depsgraph_get()
+                                eval_obj = p_obj.evaluated_get(dg)
+                                new_m = bpy.data.meshes.new_from_object(eval_obj)
+                                p_obj.modifiers.remove(mod)
+                                if len(new_m.polygons) == 0:
+                                    bpy.data.meshes.remove(new_m)
+                                    continue
+                                if pre_open == 0 and utils.open_edges(new_m) > 0:
+                                    bpy.data.meshes.remove(new_m)
+                                    continue
+                                # v3.1.0 Volume-Conservation Guard: NEVER allow a hardware Boolean to collapse a mold block!
+                                new_vol = max(0.0, float(utils.mesh_volume(new_m)))
+                                if pre_vol > 10.0:
+                                    if op_name == 'UNION' and (new_vol < pre_vol * 0.94 or new_vol > pre_vol * 1.45):
+                                        bpy.data.meshes.remove(new_m)
+                                        continue
+                                    if op_name == 'DIFFERENCE' and (new_vol < pre_vol * 0.68 or new_vol > pre_vol * 1.05):
+                                        bpy.data.meshes.remove(new_m)
+                                        continue
+                                tmp_o = bpy.data.objects.new("_tmp_aabb_chk", new_m)
+                                tmp_o.matrix_world = p_obj.matrix_world.copy()
+                                n_lo, n_hi = _aabb_world(tmp_o)
+                                n_sz = n_hi - n_lo
+                                bpy.data.objects.remove(tmp_o, do_unlink=True)
+                                pad_lim = 6.0 if op_name == 'UNION' else 1.5
+                                bloated = (
+                                    n_lo.x < pre_lo.x - pad_lim or n_lo.y < pre_lo.y - pad_lim or n_lo.z < pre_lo.z - pad_lim
+                                    or n_hi.x > pre_hi.x + pad_lim or n_hi.y > pre_hi.y + pad_lim or n_hi.z > pre_hi.z + pad_lim
+                                )
+                                collapsed = (
+                                    n_sz.x < pre_sz.x - 6.0 or n_sz.y < pre_sz.y - 6.0 or n_sz.z < pre_sz.z - 6.0
+                                )
+                                if bloated or collapsed:
+                                    bpy.data.meshes.remove(new_m)
+                                    continue
+                                old_m = p_obj.data
+                                p_obj.data = new_m
+                                new_m.name = old_m.name
+                                if old_m.users == 0:
+                                    bpy.data.meshes.remove(old_m)
+                                return True
+                        finally:
+                            if jitter_vec is not None:
+                                cutter_obj.matrix_world = orig_mw
+                        return False
+
+                    batch_ok = _try_apply_obj(joined_o) or _try_apply_obj(joined_o, Vector((0.005, 0.005, 0.005)))
+                    if batch_ok:
                         baked_count += len(batch_cutters)
-                        break
+                    elif len(batch_cutters) > 1:
+                        # v3.1.0 Fallback: apply each cutter individually with micro-offset retry so 1 bad cutter never drops the batch!
+                        for single_c in batch_cutters:
+                            pre_lo, pre_hi = _aabb_world(p_obj)
+                            pre_sz = pre_hi - pre_lo
+                            pre_vol = max(0.0, float(utils.mesh_volume(p_obj.data)))
+                            if _try_apply_obj(single_c) or _try_apply_obj(single_c, Vector((0.005, -0.005, 0.005))):
+                                baked_count += 1
                 except Exception:
                     pass
                 finally:
@@ -1078,14 +1114,28 @@ def auto_generate_mold(
             raise RuntimeError("INJECTED_FAULT_AFTER_STEP1")
 
         # ------------------------------------------------------------------
-        # Step 2/5: Mold Body Generation via variant_generator + multi_part_engine
+        # Step 2/5: Accessibility-Guided Candidate Selection + Mold Body Generation (v3.8.0)
         # ------------------------------------------------------------------
-        _step(2, "Adım 2/5: Kalıp gövdesi oluşturuluyor...")
+        _step(2, "Adım 2/5: Gerçek erişilebilirlik analizi ve kalıp gövdesi oluşturuluyor...")
+        from . import geometric_accessibility_engine as gae
         hint = model_analyzer.analyze_model(work_source)
-        variants = variant_generator.generate_variants(hint)
-        chosen_cfg = next((v for v in variants if v.status != variant_generator.SKIP), None)
-        if chosen_cfg is None:
+        acc_rep = gae.analyze_directional_accessibility(work_source, pca_axes=hint.principal_axes, n_fibonacci=24, max_samples=500)
+        variants = [v for v in variant_generator.generate_variants(hint) if v.status != variant_generator.SKIP]
+        if not variants:
             raise RuntimeError("Uygun kalıp varyantı üretilemedi")
+        # v3.8.0: NEVER blindly pick first variant! Rank by accessibility & recommended_min_parts!
+        def _var_rank_key(v):
+            ax = v.split_axis if v.split_axis in ("X", "Y", "Z") else acc_rep.best_cardinal_axis
+            ax_lock = float(acc_rep.cardinal_locked_ratios.get(ax, 1.0))
+            meets_parts = 0 if int(v.target_parts) >= int(acc_rep.recommended_min_parts) else 1
+            return (meets_parts, round(ax_lock, 4), abs(int(v.target_parts) - int(acc_rep.recommended_min_parts)))
+        chosen_cfg = min(variants, key=_var_rank_key)
+        chosen_cfg.split_axis = acc_rep.best_cardinal_axis
+        decision_log.append(
+            f"Erişilebilirlik destekli strateji seçildi: {chosen_cfg.variant_id} "
+            f"(eksen={chosen_cfg.split_axis}, kilit=%{acc_rep.best_locked_ratio * 100:.1f}, "
+            f"küme={len(acc_rep.clusters)}, önerilen min parça={acc_rep.recommended_min_parts})."
+        )
 
         # Honor semantic recommendation if higher
         chosen_cfg.split_axis = sem.recommended_split_axis
@@ -1648,3 +1698,180 @@ def auto_generate_mold(
                         bpy.data.meshes.remove(t_mesh)
             except Exception:
                 pass
+
+
+def optimize_minimum_demoldable_mold(
+    source: Any,
+    context: Any = None,
+    *,
+    max_local_cuts: int = 6,
+    bake_hardware: bool = True,
+) -> Dict[str, Any]:
+    """v3.2.0 Minimum-Piece-First Demoldability Optimizer:
+    1. Tries 2 pieces first -> stops immediately if PRODUCTION_READY!
+    2. If locked, tries 4 pieces -> keeps whichever strictly improves QA/demolding.
+    3. Applies targeted LOCAL cuts ONLY on locked pieces and verifies each cut actually
+       improves demoldability — automatically reverting any unhelpful cut!
+    """
+    from . import demolding_engine, mold_qa_validator as mqa, mold_revision_engine as mre, parting_line_engine as ple, symmetric_cut_engine as sce
+
+    ctx = context if context is not None else bpy.context
+    props = getattr(ctx.scene, "easymold_props", None)
+    if source is None or getattr(source, "type", None) != "MESH":
+        return {"ok": False, "summary_tr": "Optimize edilecek geçerli bir 3D mesh modeli seçili değil."}
+
+    def _eval_state(coll_obj: Any):
+        qa_rep = mqa.run_independent_mold_qa(source, coll_obj, props)
+        fails = [c.check_id for c in qa_rep.checks if c.status == mqa.FAIL]
+        try:
+            drep = demolding_engine.run_demold_simulation(source, props, result_coll=coll_obj)
+            locked_names = [
+                getattr(pr, "piece_name", "")
+                for pr in getattr(drep, "per_piece", [])
+                if getattr(pr, "status", PASS) == FAIL or getattr(pr, "blocking_count", 0) > 0
+            ]
+            blocked_cnt = sum(1 for pr in getattr(drep, "per_piece", []) if getattr(pr, "status", PASS) == FAIL)
+        except Exception:
+            locked_names = []
+            blocked_cnt = 0
+        return qa_rep, fails, blocked_cnt, locked_names
+
+    attempts: List[Dict[str, Any]] = []
+
+    # Step 1: Always try 2 pieces first!
+    gen2 = auto_generate_mold(source, context=ctx, target_parts=2, bake_hardware=bake_hardware)
+    coll = bpy.data.collections.get(gen2.collection_name) if gen2.collection_name else None
+    if coll is None:
+        return {"ok": False, "summary_tr": f"2 parçalı başlangıç kalıbı üretilemedi: {gen2.summary_tr}"}
+
+    qa2, fails2, blk2, locked2 = _eval_state(coll)
+    initial_qa = qa2.to_dict()
+    attempts.append({"stage": "2_pieces", "pieces": len(get_group_pieces(coll)), "fails": fails2, "blocked": blk2, "production_ready": qa2.production_ready})
+
+    if qa2.production_ready:
+        return {
+            "ok": True,
+            "collection_name": coll.name,
+            "best_piece_count": len(get_group_pieces(coll)),
+            "production_ready": True,
+            "kept_local_cuts": 0,
+            "reverted_unhelpful_cuts": 0,
+            "attempts": attempts,
+            "initial_qa": initial_qa,
+            "final_qa": qa2.to_dict(),
+            "defects": [],
+            "summary_tr": f"Optimizasyon tamamlandı: En az parça (2 parça) ile PRODUCTION_READY sağlandı, gereksiz kesim yapılmadı.",
+        }
+
+    cur_qa, cur_fails, cur_blk, cur_locked = qa2, fails2, blk2, locked2
+
+    # Step 2: If 2-piece failed demold/QA, try 4-piece ladder step (skip redundant full rebuild on ultra-high-poly > 500k faces
+    # and go directly to fast targeted local cuts on the already-carved 2-piece mold!)
+    if len(source.data.polygons) <= 500000:
+        gen4 = auto_generate_mold(source, context=ctx, target_parts=4, bake_hardware=bake_hardware)
+        coll4 = bpy.data.collections.get(gen4.collection_name) if gen4.collection_name else None
+        if coll4 is not None:
+            qa4, fails4, blk4, locked4 = _eval_state(coll4)
+            attempts.append({"stage": "4_pieces", "pieces": len(get_group_pieces(coll4)), "fails": fails4, "blocked": blk4, "production_ready": qa4.production_ready})
+            if (len(fails4), blk4) < (len(cur_fails), cur_blk) or (qa4.production_ready and not cur_qa.production_ready):
+                coll = coll4
+                cur_qa, cur_fails, cur_blk, cur_locked = qa4, fails4, blk4, locked4
+            else:
+                # 4-piece did NOT strictly improve -> revert back to 2-piece!
+                gen2b = auto_generate_mold(source, context=ctx, target_parts=2, bake_hardware=bake_hardware)
+                coll = bpy.data.collections.get(gen2b.collection_name)
+                cur_qa, cur_fails, cur_blk, cur_locked = _eval_state(coll)
+
+    if cur_qa.production_ready:
+        return {
+            "ok": True,
+            "collection_name": coll.name,
+            "best_piece_count": len(get_group_pieces(coll)),
+            "production_ready": True,
+            "kept_local_cuts": 0,
+            "reverted_unhelpful_cuts": 0,
+            "attempts": attempts,
+            "initial_qa": initial_qa,
+            "final_qa": cur_qa.to_dict(),
+            "defects": [],
+            "summary_tr": f"Optimizasyon tamamlandı: {len(get_group_pieces(coll))} parça ile PRODUCTION_READY sağlandı.",
+        }
+
+    # Step 3: Targeted LOCAL cuts ONLY on locked pieces with strict benefit verification & auto-rollback!
+    kept_local = 0
+    reverted_local = 0
+    tried_axes = [Vector((0, 0, 1)), Vector((0, 1, 0)), Vector((1, 0, 0))]
+    for step_i in range(max(0, int(max_local_cuts))):
+        if cur_qa.production_ready:
+            break
+        pcs = get_group_pieces(coll)
+        if not pcs:
+            break
+        # Pick locked piece (or largest piece if locked name list empty)
+        target_p = None
+        if cur_locked:
+            for p in pcs:
+                if p.name in cur_locked:
+                    target_p = p
+                    break
+        if target_p is None:
+            target_p = max(pcs, key=lambda o: utils.mesh_volume(o.data))
+
+        plo, phi = _aabb_world(target_p)
+        psz = phi - plo
+        p_center = (plo + phi) * 0.5
+        # Pick axis aligned with longest dimension first, cycling through axes
+        axis_order = sorted(range(3), key=lambda k: psz[k], reverse=True)
+        ax_idx = axis_order[step_i % 3]
+        nvec = Vector((1.0 if ax_idx == 0 else 0.0, 1.0 if ax_idx == 1 else 0.0, 1.0 if ax_idx == 2 else 0.0))
+
+        target_name = target_p.name
+        pre_ver = int(coll.get("easymold_version", 1))
+        cres = sce.apply_plane_specs_to_mold(
+            [ple.CutPlaneSpec(origin=p_center, normal=nvec, label=f"LocalOpt_{step_i + 1}")],
+            context=ctx,
+            source=source,
+            sync_hardware=True,
+            target_piece_names=[target_name],
+        )
+        if not cres.get("ok"):
+            continue
+        new_qa, new_fails, new_blk, new_locked = _eval_state(coll)
+        improved = (len(new_fails), new_blk) < (len(cur_fails), cur_blk) or (new_qa.production_ready and not cur_qa.production_ready)
+        attempts.append({
+            "stage": f"local_cut_{step_i + 1}",
+            "target_piece": target_name,
+            "axis": ("X", "Y", "Z")[ax_idx],
+            "pieces": len(get_group_pieces(coll)),
+            "fails": new_fails,
+            "blocked": new_blk,
+            "improved": improved,
+        })
+        if improved:
+            kept_local += 1
+            cur_qa, cur_fails, cur_blk, cur_locked = new_qa, new_fails, new_blk, new_locked
+        else:
+            # Unhelpful cut -> automatically roll back to exact pre-cut version!
+            rollback_v = max(1, int(cres.get("version", pre_ver + 1)) - 1)
+            mre.restore_mold_version(coll, rollback_v)
+            reverted_local += 1
+
+    final_pcs = get_group_pieces(coll)
+    defects = [{"check_id": c.check_id, "title_tr": c.title_tr, "detail_tr": c.detail_tr} for c in cur_qa.checks if c.status == mqa.FAIL]
+    return {
+        "ok": True,
+        "collection_name": coll.name,
+        "best_piece_count": len(final_pcs),
+        "production_ready": cur_qa.production_ready,
+        "kept_local_cuts": kept_local,
+        "reverted_unhelpful_cuts": reverted_local,
+        "attempts": attempts,
+        "initial_qa": initial_qa,
+        "final_qa": cur_qa.to_dict(),
+        "defects": defects,
+        "summary_tr": (
+            f"Minimum Parça Optimizasyonu: {len(final_pcs)} parça "
+            f"(Üretime Hazır={cur_qa.production_ready}, tutulan lokal kesim={kept_local}, "
+            f"geri alınan faydasız kesim={reverted_local}, kalan FAIL={len(defects)})."
+        ),
+    }

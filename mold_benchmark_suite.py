@@ -640,3 +640,191 @@ def build_top_3_candidates(
         ),
     }
 
+
+def run_single_stl_optimization_in_process(
+    stl_path: str,
+    model_out_dir: str,
+    *,
+    max_local_cuts: int = 3,
+    export_stl: bool = True,
+    save_blend: bool = True,
+) -> Dict[str, Any]:
+    """Run full 25-candidate screening + minimum-piece local-cut optimization + QA + HTML guide
+    for a single STL file inside the current Blender process and write all deliverables into `model_out_dir`.
+    """
+    from . import assembly_guide_engine
+
+    t0 = time.monotonic()
+    stem = os.path.splitext(os.path.basename(stl_path))[0]
+    os.makedirs(model_out_dir, exist_ok=True)
+    report_path = os.path.join(model_out_dir, "optimization_report.json")
+
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.wm.stl_import(filepath=stl_path)
+        src = bpy.context.active_object
+        if src is None or src.type != 'MESH':
+            raise RuntimeError(f"STL içe aktarılamadı: {stl_path}")
+
+        props = getattr(bpy.context.scene, "easymold_props", None)
+        if props is not None:
+            props.margin = 10.0
+            props.use_sealing_groove = True
+            props.use_exterior_marks = True
+            props.use_nut_pockets = True
+            props.merge_sliver_pct = 2.0
+
+        sem = ata.analyze_model_semantic(src)
+        ranked_25 = evaluate_25_lightweight_candidates(src).get("candidates", [])
+        opt = amo.optimize_minimum_demoldable_mold(
+            src, context=bpy.context, max_local_cuts=max_local_cuts, bake_hardware=True
+        )
+        coll = bpy.data.collections.get(opt.get("collection_name", "")) if opt.get("ok") else None
+
+        # Delete any unused non-winning EM_Version_* collections to keep final .blend lean
+        if coll is not None:
+            for c in list(bpy.data.collections):
+                if c.name.startswith("EM_Version_"):
+                    utils.delete_collection(c)
+
+        stl_files: List[str] = []
+        guide_info: Dict[str, Any] = {}
+        blend_path = ""
+        if coll is not None:
+            amo.build_automold_animation(context=bpy.context, source=src, mode='CYCLE')
+            pieces = amo.get_group_pieces(coll)
+            if export_stl and pieces:
+                stl_dir = os.path.join(model_out_dir, "stl")
+                paths, _inf = export.export_pieces(pieces, stl_dir, "STL", stem)
+                stl_files = [os.path.basename(p) for p in paths]
+            guide_info = assembly_guide_engine.export_assembly_guide(coll, model_out_dir, source=src, props=props)
+            if save_blend:
+                blend_path = os.path.join(model_out_dir, f"{stem}_best_mold.blend")
+                bpy.ops.wm.save_as_mainfile(filepath=blend_path, copy=True)
+
+        rec = {
+            "ok": bool(opt.get("ok")),
+            "model_name": stem,
+            "stl_path": stl_path,
+            "faces": len(src.data.polygons),
+            "evaluated_25_count": len(ranked_25),
+            "top3_lightweight": ranked_25[:3],
+            "best_piece_count": opt.get("best_piece_count", 0),
+            "production_ready": bool(opt.get("production_ready", False)),
+            "kept_local_cuts": opt.get("kept_local_cuts", 0),
+            "reverted_unhelpful_cuts": opt.get("reverted_unhelpful_cuts", 0),
+            "attempts": opt.get("attempts", []),
+            "initial_qa": opt.get("initial_qa", {}),
+            "final_qa": opt.get("final_qa", {}),
+            "defects": opt.get("defects", []),
+            "stl_exported_count": len(stl_files),
+            "guide_html": guide_info.get("html_path", ""),
+            "bom_csv": guide_info.get("csv_path", ""),
+            "blend_path": blend_path,
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "summary_tr": opt.get("summary_tr", ""),
+        }
+        with open(report_path, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=2, ensure_ascii=False)
+        return rec
+    except Exception as exc:
+        rec = {
+            "ok": False,
+            "model_name": stem,
+            "stl_path": stl_path,
+            "production_ready": False,
+            "error": str(exc),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+        }
+        with open(report_path, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=2, ensure_ascii=False)
+        return rec
+
+
+def run_stl_folder_optimization(
+    stl_folder: str,
+    *,
+    timeout_per_model_sec: int = 300,
+    max_local_cuts: int = 3,
+    limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """v3.6.0: Optimize every STL file in `stl_folder` inside its own isolated Blender 5.3 subprocess,
+    writing each model's winning mold, STLs, HTML guide, BOM CSV, and QA report into `<ModelName>_Mold/`.
+    """
+    import subprocess
+
+    stl_files = sorted(
+        os.path.join(stl_folder, f)
+        for f in os.listdir(stl_folder)
+        if f.lower().endswith(".stl") and os.path.isfile(os.path.join(stl_folder, f))
+    )
+    if limit is not None:
+        stl_files = stl_files[:int(limit)]
+
+    blender_exe = bpy.app.binary_path
+    addon_root = os.path.dirname(os.path.abspath(__file__))
+    results: List[Dict[str, Any]] = []
+    t_all = time.monotonic()
+
+    for idx, stl_path in enumerate(stl_files, 1):
+        stem = os.path.splitext(os.path.basename(stl_path))[0]
+        model_dir = os.path.join(stl_folder, f"{stem}_Mold")
+        os.makedirs(model_dir, exist_ok=True)
+        report_path = os.path.join(model_dir, "optimization_report.json")
+        worker_code = (
+            "import importlib.util, os, sys, bpy\n"
+            f"REPO = {addon_root!r}\n"
+            "spec = importlib.util.spec_from_file_location('easymold', os.path.join(REPO, '__init__.py'), submodule_search_locations=[REPO])\n"
+            "em = importlib.util.module_from_spec(spec); sys.modules['easymold'] = em; spec.loader.exec_module(em)\n"
+            "em.register()\n"
+            "from easymold import mold_benchmark_suite as mbs\n"
+            f"mbs.run_single_stl_optimization_in_process({stl_path!r}, {model_dir!r}, max_local_cuts={int(max_local_cuts)})\n"
+        )
+        t_m = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [blender_exe, "--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", worker_code],
+                capture_output=True,
+                text=True,
+                timeout=int(timeout_per_model_sec),
+            )
+            if os.path.isfile(report_path):
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    rec = json.load(fh)
+            else:
+                rec = {
+                    "ok": False,
+                    "model_name": stem,
+                    "production_ready": False,
+                    "error": f"EXIT_{proc.returncode}: {(proc.stderr or proc.stdout)[-300:]}",
+                    "elapsed_sec": round(time.monotonic() - t_m, 2),
+                }
+        except subprocess.TimeoutExpired:
+            rec = {
+                "ok": False,
+                "model_name": stem,
+                "production_ready": False,
+                "error": f"TIMEOUT_{timeout_per_model_sec}s",
+                "elapsed_sec": float(timeout_per_model_sec),
+            }
+            with open(report_path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2, ensure_ascii=False)
+        results.append(rec)
+        print(
+            f"[{idx}/{len(stl_files)}] {stem}: ok={rec.get('ok')} pieces={rec.get('best_piece_count', 0)} "
+            f"prod_ready={rec.get('production_ready')} time={rec.get('elapsed_sec')}s",
+            flush=True,
+        )
+
+    summary = {
+        "ok": True,
+        "total_models": len(results),
+        "succeeded_models": sum(1 for r in results if r.get("ok")),
+        "production_ready_models": sum(1 for r in results if r.get("production_ready")),
+        "total_elapsed_sec": round(time.monotonic() - t_all, 2),
+        "models": results,
+    }
+    with open(os.path.join(stl_folder, "batch_14_models_summary.json"), "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2, ensure_ascii=False)
+    return summary
+

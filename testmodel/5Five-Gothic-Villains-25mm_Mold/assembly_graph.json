@@ -1,0 +1,192 @@
+{
+  "ok": true,
+  "source_name": "5Five-Gothic-Villains-25mm",
+  "collection": "EM_AutoMold_5Five-Gothic-Villains-25mm",
+  "piece_count": 3,
+  "seam_count": 3,
+  "cut_history": [
+    {
+      "version": 2,
+      "planes_applied": [
+        "LocalOpt_1"
+      ],
+      "pieces_after": 3,
+      "merged_slivers": 0
+    },
+    {
+      "version": 2,
+      "planes_applied": [
+        "LocalOpt_2"
+      ],
+      "pieces_after": 3,
+      "merged_slivers": 0
+    }
+  ],
+  "hardware_bom": {
+    "bolts": 8,
+    "pin_pairs": 6,
+    "hex_nuts": 8,
+    "air_vents": 2,
+    "sealing_grooves": 0
+  },
+  "pieces": [
+    {
+      "step": 1,
+      "code": "A1",
+      "name": "EM_AutoMold_Part_01.001",
+      "role": "ANA PARÇA",
+      "dims_mm": [
+        45.0,
+        26.4,
+        54.0
+      ],
+      "aabb_min": [
+        148.82,
+        86.93,
+        -10.0
+      ],
+      "aabb_max": [
+        193.82,
+        113.35,
+        43.96
+      ],
+      "volume_cm3": 50.25,
+      "center_z": 17.0,
+      "neighbors": [
+        "A2",
+        "A3"
+      ],
+      "depends_on": []
+    },
+    {
+      "step": 2,
+      "code": "A2",
+      "name": "EM_AutoMold_Part_03",
+      "role": "ANA PARÇA",
+      "dims_mm": [
+        26.5,
+        22.5,
+        54.0
+      ],
+      "aabb_min": [
+        148.82,
+        109.43,
+        -10.0
+      ],
+      "aabb_max": [
+        175.32,
+        131.93,
+        43.96
+      ],
+      "volume_cm3": 25.08,
+      "center_z": 17.0,
+      "neighbors": [
+        "A1",
+        "A3"
+      ],
+      "depends_on": [
+        "A1"
+      ]
+    },
+    {
+      "step": 3,
+      "code": "A3",
+      "name": "EM_AutoMold_Part_02",
+      "role": "ANA PARÇA",
+      "dims_mm": [
+        22.5,
+        22.5,
+        54.0
+      ],
+      "aabb_min": [
+        171.32,
+        109.43,
+        -10.0
+      ],
+      "aabb_max": [
+        193.82,
+        131.93,
+        43.96
+      ],
+      "volume_cm3": 24.68,
+      "center_z": 17.0,
+      "neighbors": [
+        "A1",
+        "A2"
+      ],
+      "depends_on": [
+        "A1",
+        "A2"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "a": "A1",
+      "b": "A2",
+      "axis": "Y",
+      "area_mm2": 220.3,
+      "contact_verified": true
+    },
+    {
+      "a": "A1",
+      "b": "A3",
+      "axis": "Y",
+      "area_mm2": 807.7,
+      "contact_verified": true
+    },
+    {
+      "a": "A2",
+      "b": "A3",
+      "axis": "X",
+      "area_mm2": 946.3,
+      "contact_verified": true
+    }
+  ],
+  "steps": [
+    {
+      "step": 1,
+      "code": "A1",
+      "name": "EM_AutoMold_Part_01.001",
+      "neighbors": [
+        "A2",
+        "A3"
+      ],
+      "depends_on": [],
+      "instruction_tr": "Ana taban parçası A1 (EM_AutoMold_Part_01.001) düz zemine yerleştirin."
+    },
+    {
+      "step": 2,
+      "code": "A2",
+      "name": "EM_AutoMold_Part_03",
+      "neighbors": [
+        "A1",
+        "A3"
+      ],
+      "depends_on": [
+        "A1"
+      ],
+      "instruction_tr": "A2 (EM_AutoMold_Part_03) parçasını yerleştirin; dayandığı/bağlandığı parçalar: A1."
+    },
+    {
+      "step": 3,
+      "code": "A3",
+      "name": "EM_AutoMold_Part_02",
+      "neighbors": [
+        "A1",
+        "A2"
+      ],
+      "depends_on": [
+        "A1",
+        "A2"
+      ],
+      "instruction_tr": "A3 (EM_AutoMold_Part_02) parçasını yerleştirin; dayandığı/bağlandığı parçalar: A1, A2."
+    }
+  ],
+  "disassembly_order": [
+    "A3",
+    "A2",
+    "A1"
+  ],
+  "summary_tr": "Gerçek temaslı montaj grafiği hazır: 3 parça, 3 doğrulanmış birleşim, 3 montaj adımı."
+}

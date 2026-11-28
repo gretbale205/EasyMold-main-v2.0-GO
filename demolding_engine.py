@@ -207,19 +207,38 @@ def _assembled_collider(obj, name=None):
     return col
 
 
+def _fibonacci_sphere_dirs(n: int = 36) -> list:
+    """Deterministic uniform unit vectors on the full 3D sphere (golden-angle spiral)."""
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    out = []
+    for i in range(n):
+        z = 1.0 - (2.0 * (i + 0.5) / float(n))
+        r = math.sqrt(max(0.0, 1.0 - z * z))
+        th = golden * i
+        out.append(Vector((r * math.cos(th), r * math.sin(th), z)).normalized())
+    return out
+
+
+_FIB_SPHERE_DIRS = _fibonacci_sphere_dirs(36)
+
+
 def _candidate_directions(piece_col: ce.MeshCollider, master_col: ce.MeshCollider):
-    """Ordered candidate rigid-body pull directions for `piece_col` away from `master_col`."""
+    """Ordered 52+ candidate rigid-body pull directions (cardinal + diagonals + Fibonacci sphere, v3.9.0)."""
     out = (piece_col.center - master_col.center)
-    dirs = []
     if out.length > 1e-4:
         out_n = out.normalized()
-        # Sort cardinal axes by alignment with outward vector first (fastest hit for clean molds)
         card = sorted(_CARDINAL_DIRS, key=lambda d: -d.dot(out_n))
         diag1 = sorted(_EDGE_DIAG_DIRS, key=lambda d: -d.dot(out_n))
         diag2 = sorted(_CORNER_DIAG_DIRS, key=lambda d: -d.dot(out_n))
-        dirs = card + diag1[:6] + diag2[:4]
+        fib = sorted(_FIB_SPHERE_DIRS, key=lambda d: -d.dot(out_n))
+        raw = [out_n] + card + diag1[:8] + diag2[:4] + fib
     else:
-        dirs = list(_CARDINAL_DIRS) + list(_EDGE_DIAG_DIRS[:6])
+        raw = list(_CARDINAL_DIRS) + list(_EDGE_DIAG_DIRS) + list(_FIB_SPHERE_DIRS)
+    # Deduplicate within ~6 degrees while preserving priority order (fast early exit on clean molds)
+    dirs = []
+    for d in raw:
+        if not any(d.dot(u) > 0.994 for u in dirs):
+            dirs.append(d)
     return dirs
 
 
@@ -433,6 +452,9 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
         master_obj = source
 
     printable_objs = export.printable(result_coll, include_master=False)
+    if not printable_objs:
+        from . import auto_mold_orchestrator as amo
+        printable_objs = amo.get_group_pieces(result_coll)
     if not printable_objs:
         raise utils.MoldError("No printable mold pieces found in the result collection")
 

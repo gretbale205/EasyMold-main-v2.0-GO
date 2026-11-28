@@ -1292,6 +1292,22 @@ class EasyMoldVariantSettings(bpy.types.PropertyGroup):
         description="Summary of the latest Stage 11B automated mold generation",
         default="",
     )
+    merge_joint_mode: bpy.props.EnumProperty(
+        name="Birleştirme / Kilit Tipi",
+        description="Seçili kalıp parçalarını birleştirme veya birleşim yüzeyine mekanik kilit ekleme yöntemi",
+        items=[
+            ('UNION', "Gerçek UNION (Tek Parça)", "Seçili parçaları gerçek manifold Boolean UNION ile tek parçada birleştir"),
+            ('TONGUE_GROOVE', "Erkek-Dişi Kilit", "Birleşim yüzeyine erkek-dişi geçme kilidi ekle"),
+            ('DOVETAIL', "Kırlangıç Geçme", "Birleşim yüzeyine açılı kırlangıç (dovetail) kilidi ekle"),
+            ('GLUE_CHANNEL', "Yapıştırıcı Kanalı", "Birleşim yüzeylerine yapıştırıcı kanalı ve boşluğu aç"),
+        ],
+        default='UNION',
+    )
+    merge_glue_clearance_mm: bpy.props.FloatProperty(
+        name="Kilit / Yapıştırıcı Boşluğu (mm)",
+        description="Erkek-dişi kilit, kırlangıç geçme veya yapıştırıcı kanalı için tolerans boşluğu (mm)",
+        default=0.25, min=0.05, max=2.0, precision=2,
+    )
     confirm_delete_holes: bpy.props.BoolProperty(
         name="Silme İşlemini Onayla",
         description="Eklenen tüm EM_Bolt_, EM_Pin_, EM_Pour_, EM_Vent_ objelerini silmeden önce işaretlenmelidir",

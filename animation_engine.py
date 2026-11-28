@@ -198,6 +198,9 @@ def verify_and_build_sequence(source, props, mode='DISASSEMBLY', result_coll=Non
     frep = fastening_engine.analyze_fastening(source, props, result_coll=result_coll)
 
     printable_objs = export.printable(result_coll, include_master=False)
+    if not printable_objs:
+        from . import auto_mold_orchestrator as amo
+        printable_objs = amo.get_group_pieces(result_coll)
     piece_cols = {o.name: demolding_engine._assembled_collider(o) for o in printable_objs}
     if props.mold_type == 'DIRECT':
         master_obj = next((o for o in result_coll.objects if o.type == 'MESH' and "(preview)" in o.name), source)

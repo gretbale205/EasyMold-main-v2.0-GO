@@ -2128,7 +2128,7 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
             sname = str(coll.get("easymold_source_name", ""))
             source = bpy.data.objects.get(sname) if sname else None
         qa = mold_qa_validator.run_independent_mold_qa(source, coll, context.scene.easymold_props)
-        recs = mold_revision_engine.generate_actionable_recommendations(source, qa)
+        recs = mold_revision_engine.generate_actionable_recommendations(source, qa, coll=coll)
         # Also propose REDUCE_PART_COUNT if piece count exceeds user's max_mold_parts target!
         max_p = int(getattr(context.scene.easymold_props, "max_mold_parts", 16))
         pcs_now = auto_mold_orchestrator.get_group_pieces(coll) if coll is not None else []
@@ -2143,8 +2143,15 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
                 action_type="REDUCE_PART_COUNT",
             ))
         context.scene.easymold_wizard_short_status = qa.summary_tr
-        context.scene.easymold_wizard_short_advice = recs[0].action_tr if recs else "Sorun yok — üretime hazır."
-        context.scene.easymold_wizard_rec_action = recs[0].action_type if recs else ""
+        if qa.production_ready:
+            context.scene.easymold_wizard_short_advice = "Sorun yok — üretime hazır."
+            context.scene.easymold_wizard_rec_action = ""
+        elif recs:
+            context.scene.easymold_wizard_short_advice = recs[0].action_tr
+            context.scene.easymold_wizard_rec_action = recs[0].action_type
+        else:
+            context.scene.easymold_wizard_short_advice = "Otomatik öneriler tükendi — 'En Az Parçayla Optimize Et' veya manuel lokal kesim deneyin."
+            context.scene.easymold_wizard_rec_action = ""
         level = 'INFO' if qa.production_ready else 'WARNING'
         self.report({level}, qa.summary_tr)
         return {'FINISHED'}
@@ -2166,7 +2173,24 @@ class EASYMOLD_OT_apply_recommendation(bpy.types.Operator):
         source = auto_mold_orchestrator.resolve_real_source(context)
         res = mold_revision_engine.apply_recommendation(act, context=context, source=source)
         context.scene.easymold_wizard_short_status = res["summary_tr"]
-        if res.get("ok"):
+        # v4.1.0: Immediately refresh next UNTRIED recommendation after applying!
+        coll_now = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if coll_now is not None and source is None:
+            sname = str(coll_now.get("easymold_source_name", ""))
+            source = bpy.data.objects.get(sname) if sname else None
+        if coll_now is not None and source is not None:
+            qa_now = mold_qa_validator.run_independent_mold_qa(source, coll_now, context.scene.easymold_props)
+            next_recs = mold_revision_engine.generate_actionable_recommendations(source, qa_now, coll=coll_now)
+            if qa_now.production_ready:
+                context.scene.easymold_wizard_short_advice = "Sorun yok — üretime hazır."
+                context.scene.easymold_wizard_rec_action = ""
+            elif next_recs:
+                context.scene.easymold_wizard_short_advice = next_recs[0].action_tr
+                context.scene.easymold_wizard_rec_action = next_recs[0].action_type
+            else:
+                context.scene.easymold_wizard_short_advice = "Otomatik öneriler tükendi — 'En Az Parçayla Optimize Et' deneyin."
+                context.scene.easymold_wizard_rec_action = ""
+        elif res.get("ok"):
             context.scene.easymold_wizard_rec_action = ""
         self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
         return {'FINISHED'}
@@ -2242,6 +2266,43 @@ class EASYMOLD_OT_export_assembly_guide(bpy.types.Operator):
             return {'CANCELLED'}
         out_dir = os.path.join(_resolve_report_dir(context.scene), "easymold_assembly_guide")
         res = assembly_guide_engine.export_assembly_guide(coll, out_dir, source=source, props=context.scene.easymold_props)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_optimize_min_demoldable(bpy.types.Operator):
+    bl_idname = "object.easymold_optimize_min_demoldable"
+    bl_label = "En Az Parçayla Optimize Et"
+    bl_description = "Önce 2, sonra 4 parça ve gerekirse yalnızca kilitlenen bölgeye lokal kesim uygulayarak en az parçalı üretilebilir kalıbı bul"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            self.report({'WARNING'}, "Önce optimize edilecek 3D modeli seçin.")
+            return {'CANCELLED'}
+        res = auto_mold_orchestrator.optimize_minimum_demoldable_mold(source, context=context, max_local_cuts=4, bake_hardware=True)
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_merge_selected_pieces(bpy.types.Operator):
+    bl_idname = "object.easymold_merge_selected_pieces"
+    bl_label = "Seçili Parçaları Birleştir / Kilit Ekle"
+    bl_description = "Seçili 2+ kalıp parçasına gerçek Boolean UNION, Erkek-Dişi Kilit, Kırlangıç Geçme veya Yapıştırıcı Kanalı uygula"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        props = context.scene.easymold_props
+        sel = [o for o in context.selected_objects if o.type == 'MESH']
+        res = symmetric_cut_engine.join_selected_mold_pieces(
+            sel,
+            mode=str(getattr(props, "merge_joint_mode", "UNION")),
+            glue_clearance_mm=float(getattr(props, "merge_glue_clearance_mm", 0.25)),
+            context=context,
+        )
         context.scene.easymold_wizard_short_status = res["summary_tr"]
         self.report({'INFO' if res.get("ok") else 'WARNING'}, res["summary_tr"])
         return {'FINISHED'}
@@ -2530,6 +2591,8 @@ classes = (
     EASYMOLD_OT_draft_add_axis_cut,
     EASYMOLD_OT_set_view_mode,
     EASYMOLD_OT_export_assembly_guide,
+    EASYMOLD_OT_optimize_min_demoldable,
+    EASYMOLD_OT_merge_selected_pieces,
     EASYMOLD_OT_wizard_print_layout,
     EASYMOLD_OT_wizard_animation,
     EASYMOLD_OT_wizard_generate,

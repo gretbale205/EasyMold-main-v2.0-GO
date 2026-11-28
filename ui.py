@@ -173,6 +173,14 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_anim.scale_y = 1.15
         r_anim.operator("object.easymold_wizard_animation", text="Kurulum / Ayırma Animasyonu", icon='ACTION').mode = 'CYCLE'
 
+        # v3.2.0 & v3.4.0: Minimum-Piece Auto-Optimizer + Selected Pieces True Geometric Join / Interlocks
+        b_opt = layout.box()
+        b_opt.operator("object.easymold_optimize_min_demoldable", text="En Az Parçayla Optimize Et (2→4→Lokal)", icon='AUTO')
+        r_jn = b_opt.row(align=True)
+        r_jn.prop(props, "merge_joint_mode", text="")
+        r_jn.prop(props, "merge_glue_clearance_mm", text="mm")
+        b_opt.operator("object.easymold_merge_selected_pieces", text="Seçili Parçaları Birleştir / Kilit Ekle", icon='MOD_BOOLEAN')
+
         # Export Row
         b3 = layout.box()
         b3.row().prop(props, "export_format", expand=True)

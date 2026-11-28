@@ -69,8 +69,20 @@ def _apply_boolean_with_solver(
     cutter_obj: Any,
     operation: str,
     solver: str,
+    *,
+    min_vol_ratio: float = 0.0,
+    preserve_manifold: bool = False,
 ) -> Tuple[bool, int]:
-    """Apply a boolean modifier on `target_obj` using `solver` via evaluated depsgraph (no UI context needed)."""
+    """Apply a boolean modifier on `target_obj` using `solver` via evaluated depsgraph (no UI context needed).
+    v3.1.0: Enforces volume-conservation guard so collapsed/inverted Booleans never destroy mold pieces!
+    """
+    from . import utils
+    pre_vol = max(0.0, float(utils.mesh_volume(target_obj.data)))
+    pre_open = utils.open_edges(target_obj.data)
+    eff_min_ratio = float(min_vol_ratio)
+    if operation == 'UNION' and pre_vol > 1.0:
+        eff_min_ratio = max(eff_min_ratio, 0.92)
+
     mod = target_obj.modifiers.new(name=f"EM_Bool_{solver}", type='BOOLEAN')
     mod.operation = operation
     mod.object = cutter_obj
@@ -89,6 +101,14 @@ def _apply_boolean_with_solver(
         if n_faces == 0:
             bpy.data.meshes.remove(new_mesh)
             return False, 0
+        if preserve_manifold and pre_open == 0 and utils.open_edges(new_mesh) > 0:
+            bpy.data.meshes.remove(new_mesh)
+            return False, 0
+        if eff_min_ratio > 0.0 and pre_vol > 1.0:
+            new_vol = max(0.0, float(utils.mesh_volume(new_mesh)))
+            if new_vol < pre_vol * eff_min_ratio:
+                bpy.data.meshes.remove(new_mesh)
+                return False, 0
         old_mesh = target_obj.data
         target_obj.data = new_mesh
         new_mesh.name = old_mesh.name

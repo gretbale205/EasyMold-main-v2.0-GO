@@ -1,0 +1,347 @@
+{
+  "ok": true,
+  "model_name": "12woman",
+  "stl_path": "E:\\EasyMold-main\\testmodel\\12woman.stl",
+  "faces": 158798,
+  "evaluated_25_count": 25,
+  "top3_lightweight": [
+    {
+      "candidate_id": "C25_MULTI_CORE_AUTO_Y_6p",
+      "strategy_family": "MULTI_CORE_AUTO",
+      "split_axis": "Y",
+      "target_parts": 6,
+      "diagonal_angle_deg": 25.0,
+      "margin_mm": 11.0,
+      "score": 91.08,
+      "breakdown": {
+        "demoldability": 100.0,
+        "geometric_fit": 90.5,
+        "sealing_potential": 75.5,
+        "structural_strength": 89.2,
+        "printability": 95.0,
+        "part_optimization": 100.0
+      }
+    },
+    {
+      "candidate_id": "C24_DIAGONAL_6_Y30_Y_6p",
+      "strategy_family": "DIAGONAL_6_Y30",
+      "split_axis": "Y",
+      "target_parts": 6,
+      "diagonal_angle_deg": 30.0,
+      "margin_mm": 10.0,
+      "score": 90.45,
+      "breakdown": {
+        "demoldability": 100.0,
+        "geometric_fit": 90.5,
+        "sealing_potential": 74.0,
+        "structural_strength": 87.0,
+        "printability": 95.0,
+        "part_optimization": 100.0
+      }
+    },
+    {
+      "candidate_id": "C22_DIAGONAL_SYM_Y35_Y_4p",
+      "strategy_family": "DIAGONAL_SYM_Y35",
+      "split_axis": "Y",
+      "target_parts": 4,
+      "diagonal_angle_deg": 35.0,
+      "margin_mm": 10.0,
+      "score": 90.09,
+      "breakdown": {
+        "demoldability": 99.4,
+        "geometric_fit": 90.5,
+        "sealing_potential": 83.0,
+        "structural_strength": 87.0,
+        "printability": 95.0,
+        "part_optimization": 80.0
+      }
+    }
+  ],
+  "best_piece_count": 2,
+  "production_ready": true,
+  "kept_local_cuts": 1,
+  "reverted_unhelpful_cuts": 0,
+  "attempts": [
+    {
+      "stage": "2_pieces",
+      "pieces": 1,
+      "fails": [
+        "demold_collision",
+        "assembly_order"
+      ],
+      "blocked": 0,
+      "production_ready": false
+    },
+    {
+      "stage": "4_pieces",
+      "pieces": 2,
+      "fails": [
+        "main_volume",
+        "piece_integrity",
+        "bolts_functional",
+        "vents_open",
+        "wall_thickness",
+        "demold_collision",
+        "assembly_order"
+      ],
+      "blocked": 0,
+      "production_ready": false
+    },
+    {
+      "stage": "local_cut_1",
+      "target_piece": "EM_AutoMold_Part_01",
+      "axis": "Z",
+      "pieces": 2,
+      "fails": [],
+      "blocked": 0,
+      "improved": true
+    }
+  ],
+  "initial_qa": {
+    "source_name": "12woman",
+    "collection_name": "EM_AutoMold_12woman",
+    "overall_status": "FAIL",
+    "production_ready": false,
+    "checks": [
+      {
+        "check_id": "main_volume",
+        "title_tr": "Ana Kalıp Hacmi",
+        "status": "PASS",
+        "detail_tr": "Toplam hacim=1067473.5 mm³ (dış kutu=1071155.7 mm³)"
+      },
+      {
+        "check_id": "piece_integrity",
+        "title_tr": "Kalıp Parçaları Bütünlüğü",
+        "status": "PASS",
+        "detail_tr": "1 parça sağlam."
+      },
+      {
+        "check_id": "product_cavity",
+        "title_tr": "Ürün Boşluğu",
+        "status": "PASS",
+        "detail_tr": "Ürün hacmi=50167.3 mm³, oyulmuş boşluk=3682.2 mm³"
+      },
+      {
+        "check_id": "piece_intersection",
+        "title_tr": "Gerçek Parça Kesişim Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Çakışan veya iç içe giren parça yok."
+      },
+      {
+        "check_id": "boolean_success",
+        "title_tr": "Boolean Kararlılığı",
+        "status": "PASS",
+        "detail_tr": "Taşan/ters dönmüş boolean bloğu yok."
+      },
+      {
+        "check_id": "manifold_check",
+        "title_tr": "Manifold / Su Geçirmezlik",
+        "status": "PASS",
+        "detail_tr": "Tüm parçalar %100 manifold (0 açık kenar)."
+      },
+      {
+        "check_id": "pin_matching",
+        "title_tr": "Hizalama Pimleri (Eşleşme & Çakışma)",
+        "status": "PASS",
+        "detail_tr": "2 erkek + 2 dişi pim | Pim↔Cıvata çakışma=0."
+      },
+      {
+        "check_id": "bolts_functional",
+        "title_tr": "Sabitleme Cıvataları (3B Çakışma & Boşluk)",
+        "status": "WARNING",
+        "detail_tr": "0 cıvata | Cıvata↔Cıvata=0, modele temas=0."
+      },
+      {
+        "check_id": "pour_continuous",
+        "title_tr": "Dolum Kanalı Gerçek Açıklık",
+        "status": "PASS",
+        "detail_tr": "Dolum ağzı AÇIK (raycast Z=138.99871826171875, üst duvar=151.0)"
+      },
+      {
+        "check_id": "vents_open",
+        "title_tr": "Hava Kanalları Gerçek Açıklık",
+        "status": "PASS",
+        "detail_tr": "3/3 hava kanalı raycast ile dışarıya AÇIK."
+      },
+      {
+        "check_id": "wall_thickness",
+        "title_tr": "Yerel Minimum Duvar Kalınlığı",
+        "status": "PASS",
+        "detail_tr": "Gerçek yerel min duvar=10.00 mm (önerilen >= 3.0 mm)"
+      },
+      {
+        "check_id": "demold_collision",
+        "title_tr": "Çıkarılabilirlik & Çarpışma",
+        "status": "FAIL",
+        "detail_tr": "FAIL: 0 GEÇTİ, 0 UYARI, 1 BAŞARISIZ | Ürün çıkarma: FAIL"
+      },
+      {
+        "check_id": "printer_bed_fit",
+        "title_tr": "Bambu Lab A1 Baskı Uygunluğu",
+        "status": "PASS",
+        "detail_tr": "Tabla uygun=True | PETG ~593.1 g, ~1037.8 dk"
+      },
+      {
+        "check_id": "assembly_order",
+        "title_tr": "Montaj & Söküm Sırası",
+        "status": "FAIL",
+        "detail_tr": "10 adım (FAIL, çarpışan=2): Söküm FAIL: 10 adım, 2 engelli/çarpışan"
+      },
+      {
+        "check_id": "cavity_enclosure_3d",
+        "title_tr": "3D Kalıp Kapsama & Eksik Blok Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Tüm 8 oktant dolu (doluluk=%104.6)."
+      },
+      {
+        "check_id": "swept_volume_clearance",
+        "title_tr": "Tam Süpürme Hacmi Çarpışma Testi",
+        "status": "WARNING",
+        "detail_tr": "Süpürme yolunda ürünle örtüşme şüphesi: EM_AutoMold_Part_01"
+      },
+      {
+        "check_id": "sealing_audit",
+        "title_tr": "Sızdırmazlık & Sızıntı Denetimi",
+        "status": "WARNING",
+        "detail_tr": "Sızdırmazlık denetimi uyarısı: module 'easymold.leak_engine' has no attribute 'analyze_leak_risk'"
+      }
+    ],
+    "bambu_a1_estimate": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 1067.47,
+      "estimated_filament_g": 593.1,
+      "estimated_print_minutes": 1037.8
+    },
+    "summary_tr": "Bağımsız 14-Nokta Kalıp QA [FAIL] (Üretime Hazır=False): 12 PASS, 3 WARNING, 2 FAIL | Bambu A1 (PETG): ~593.1 g / ~1037.8 dk."
+  },
+  "final_qa": {
+    "source_name": "12woman",
+    "collection_name": "EM_AutoMold_12woman",
+    "overall_status": "WARNING",
+    "production_ready": true,
+    "checks": [
+      {
+        "check_id": "main_volume",
+        "title_tr": "Ana Kalıp Hacmi",
+        "status": "PASS",
+        "detail_tr": "Toplam hacim=1063019.2 mm³ (dış kutu=1071155.7 mm³)"
+      },
+      {
+        "check_id": "piece_integrity",
+        "title_tr": "Kalıp Parçaları Bütünlüğü",
+        "status": "PASS",
+        "detail_tr": "2 parça sağlam."
+      },
+      {
+        "check_id": "product_cavity",
+        "title_tr": "Ürün Boşluğu",
+        "status": "PASS",
+        "detail_tr": "Ürün hacmi=50167.3 mm³, oyulmuş boşluk=8136.6 mm³"
+      },
+      {
+        "check_id": "piece_intersection",
+        "title_tr": "Gerçek Parça Kesişim Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Çakışan veya iç içe giren parça yok."
+      },
+      {
+        "check_id": "boolean_success",
+        "title_tr": "Boolean Kararlılığı",
+        "status": "PASS",
+        "detail_tr": "Taşan/ters dönmüş boolean bloğu yok."
+      },
+      {
+        "check_id": "manifold_check",
+        "title_tr": "Manifold / Su Geçirmezlik",
+        "status": "PASS",
+        "detail_tr": "Tüm parçalar %100 manifold (0 açık kenar)."
+      },
+      {
+        "check_id": "pin_matching",
+        "title_tr": "Hizalama Pimleri (Eşleşme & Çakışma)",
+        "status": "PASS",
+        "detail_tr": "3 erkek + 3 dişi pim | Pim↔Cıvata çakışma=0."
+      },
+      {
+        "check_id": "bolts_functional",
+        "title_tr": "Sabitleme Cıvataları (3B Çakışma & Boşluk)",
+        "status": "PASS",
+        "detail_tr": "4 cıvata | Cıvata↔Cıvata=0, modele temas=0."
+      },
+      {
+        "check_id": "pour_continuous",
+        "title_tr": "Dolum Kanalı Gerçek Açıklık",
+        "status": "PASS",
+        "detail_tr": "Dolum ağzı AÇIK (raycast Z=138.99871826171875, üst duvar=151.0)"
+      },
+      {
+        "check_id": "vents_open",
+        "title_tr": "Hava Kanalları Gerçek Açıklık",
+        "status": "PASS",
+        "detail_tr": "3/3 hava kanalı raycast ile dışarıya AÇIK."
+      },
+      {
+        "check_id": "wall_thickness",
+        "title_tr": "Yerel Minimum Duvar Kalınlığı",
+        "status": "PASS",
+        "detail_tr": "Gerçek yerel min duvar=10.00 mm (önerilen >= 3.0 mm)"
+      },
+      {
+        "check_id": "demold_collision",
+        "title_tr": "Çıkarılabilirlik & Çarpışma",
+        "status": "WARNING",
+        "detail_tr": "Söküm simülasyonu uyarısı: No printable mold pieces found in the result collection"
+      },
+      {
+        "check_id": "printer_bed_fit",
+        "title_tr": "Bambu Lab A1 Baskı Uygunluğu",
+        "status": "PASS",
+        "detail_tr": "Tabla uygun=True | PETG ~590.6 g, ~1033.5 dk"
+      },
+      {
+        "check_id": "assembly_order",
+        "title_tr": "Montaj & Söküm Sırası",
+        "status": "WARNING",
+        "detail_tr": "Montaj sırası uyarısı: No printable mold pieces found in the result collection"
+      },
+      {
+        "check_id": "cavity_enclosure_3d",
+        "title_tr": "3D Kalıp Kapsama & Eksik Blok Kontrolü",
+        "status": "PASS",
+        "detail_tr": "Tüm 8 oktant dolu (doluluk=%104.1)."
+      },
+      {
+        "check_id": "swept_volume_clearance",
+        "title_tr": "Tam Süpürme Hacmi Çarpışma Testi",
+        "status": "PASS",
+        "detail_tr": "Tüm 2 parça dışa çekiş süpürme yolunda çarpışmasız."
+      },
+      {
+        "check_id": "sealing_audit",
+        "title_tr": "Sızdırmazlık & Sızıntı Denetimi",
+        "status": "WARNING",
+        "detail_tr": "Sızdırmazlık denetimi uyarısı: module 'easymold.leak_engine' has no attribute 'analyze_leak_risk'"
+      }
+    ],
+    "bambu_a1_estimate": {
+      "printer": "Bambu Lab A1 Combo (256x256x256 mm)",
+      "filament": "PETG",
+      "fits_bed": true,
+      "oversized_pieces": [],
+      "total_mold_volume_cm3": 1063.02,
+      "estimated_filament_g": 590.6,
+      "estimated_print_minutes": 1033.5
+    },
+    "summary_tr": "Bağımsız 14-Nokta Kalıp QA [WARNING] (Üretime Hazır=True): 14 PASS, 3 WARNING, 0 FAIL | Bambu A1 (PETG): ~590.6 g / ~1033.5 dk."
+  },
+  "defects": [],
+  "stl_exported_count": 2,
+  "guide_html": "E:\\EasyMold-main\\testmodel\\12woman_Mold\\montaj_kilavuzu.html",
+  "bom_csv": "E:\\EasyMold-main\\testmodel\\12woman_Mold\\parca_listesi_bom.csv",
+  "blend_path": "E:\\EasyMold-main\\testmodel\\12woman_Mold\\12woman_best_mold.blend",
+  "elapsed_sec": 32.62,
+  "summary_tr": "Minimum Parça Optimizasyonu: 2 parça (Üretime Hazır=True, tutulan lokal kesim=1, geri alınan faydasız kesim=0, kalan FAIL=0)."
+}

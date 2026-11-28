@@ -182,9 +182,9 @@ def analyze_model(obj: Any) -> ModelAnalysisHint:
     mesh.polygons.foreach_get("center", f_c)
     mesh.polygons.foreach_get("normal", f_n)
     w_centers = f_c.reshape(-1, 3) @ rot.T + trans
-    w_normals = f_n.reshape(-1, 3) @ rot.T
-    norms = np.linalg.norm(w_normals, axis=1, keepdims=True)
-    w_normals = np.divide(w_normals, norms, out=np.zeros_like(w_normals), where=norms > 1e-9)
+    # v3.7.0 Fix: Exact inverse-transpose normal transformation (safe under non-uniform scale!)
+    from . import geometric_accessibility_engine as gae
+    w_normals = gae.compute_world_normals_exact(f_n.reshape(-1, 3), obj.matrix_world)
 
     bmin = w_verts.min(axis=0)
     bmax = w_verts.max(axis=0)
@@ -209,7 +209,13 @@ def analyze_model(obj: Any) -> ModelAnalysisHint:
 
     sym_scores = _compute_symmetry_scores(w_verts, bmin, bmax)
     sym_axes = [ax for ax in ("X", "Y", "Z") if sym_scores[ax] >= 0.85]
-    uc_ratios = _compute_undercut_ratios(w_centers, w_normals, bmin, bmax)
+    # v3.7.0: Combine true 3D BVH ray-occlusion accessibility with normal pre-screening!
+    acc_rep = gae.analyze_directional_accessibility(obj, pca_axes=principal_axes, n_fibonacci=24, max_samples=500)
+    norm_uc = _compute_undercut_ratios(w_centers, w_normals, bmin, bmax)
+    uc_ratios = {
+        ax: max(float(norm_uc.get(ax, 0.0)), float(acc_rep.cardinal_locked_ratios.get(ax, 0.0)))
+        for ax in ("X", "Y", "Z")
+    }
 
     # Best split axis: lowest undercut ratio, tie-break by highest symmetry, then X < Y < Z
     best_axis = min(

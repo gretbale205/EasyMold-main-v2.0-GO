@@ -92,7 +92,14 @@ class MoldQAReport:
 
 
 def _aabb(obj: Any) -> Tuple[Vector, Vector]:
-    return amo._aabb_world(obj)
+    """Return assembled world AABB, undoing any active `easymold_explode_shift` (v4.1.0)."""
+    lo, hi = amo._aabb_world(obj)
+    shift = obj.get("easymold_explode_shift") if obj is not None else None
+    if shift is not None and len(shift) == 3:
+        s_vec = Vector(shift)
+        lo = lo - s_vec
+        hi = hi - s_vec
+    return lo, hi
 
 
 def _raycast_channel_mouth_open(
@@ -230,8 +237,12 @@ def run_independent_mold_qa(
         )
 
     s_lo, s_hi = _aabb(source)
-    s_vol = max(0.0, float(utils.mesh_volume(source.data)))
-    p_vols = [float(utils.mesh_volume(p.data)) for p in pieces]
+    s_scale_det = abs(amo._true_matrix_world(source).determinant())
+    s_vol = max(0.0, float(utils.mesh_volume(source.data)) * (s_scale_det if s_scale_det > 1e-9 else 1.0))
+    p_vols = [
+        float(utils.mesh_volume(p.data)) * (abs(amo._true_matrix_world(p).determinant()) or 1.0)
+        for p in pieces
+    ]
     p_aabbs = [_aabb(p) for p in pieces]
     m_lo = Vector((min(a[0].x for a in p_aabbs), min(a[0].y for a in p_aabbs), min(a[0].z for a in p_aabbs)))
     m_hi = Vector((max(a[1].x for a in p_aabbs), max(a[1].y for a in p_aabbs), max(a[1].z for a in p_aabbs)))
@@ -262,9 +273,32 @@ def run_independent_mold_qa(
         f"Ürün hacmi={s_vol:.1f} mm³, oyulmuş boşluk={(box_vol - total_mold_vol):.1f} mm³"
     ))
 
-    # 4. Real Piece Intersection / Overlap Check (detects duplicate OR deep >5mm interior mesh overlap!)
+    # 4. Real Piece Intersection / Overlap Check (v3.9.0: AABB pre-filter + TRUE BVH triangle overlap!)
     dup_overlap = 0
     deep_overlap = 0
+    bvh_overlap_pairs: List[str] = []
+    p_bvhs: Dict[int, Any] = {}
+
+    def _get_shrunk_bvh(idx_p: int) -> Any:
+        if idx_p in p_bvhs:
+            return p_bvhs[idx_p]
+        try:
+            from mathutils.bvhtree import BVHTree
+            po = pieces[idx_p]
+            bm_p = bmesh.new()
+            bm_p.from_mesh(po.data)
+            bm_p.transform(amo._true_matrix_world(po))
+            # Shrink vertices slightly inward (0.4 mm) along normals so flush touching seams don't false-trigger
+            for v in bm_p.verts:
+                v.co -= v.normal * 0.4
+            tree = BVHTree.FromBMesh(bm_p)
+            bm_p.free()
+            p_bvhs[idx_p] = tree
+            return tree
+        except Exception:
+            p_bvhs[idx_p] = None
+            return None
+
     for i in range(len(p_aabbs)):
         lo_i, hi_i = p_aabbs[i]
         for j in range(i + 1, len(p_aabbs)):
@@ -275,15 +309,23 @@ def run_independent_mold_qa(
             ov_x = min(hi_i.x, hi_j.x) - max(lo_i.x, lo_j.x)
             ov_y = min(hi_i.y, hi_j.y) - max(lo_i.y, lo_j.y)
             ov_z = min(hi_i.z, hi_j.z) - max(lo_i.z, lo_j.z)
-            # Normal baked pins protrude <= 4.5 mm across a seam; > 6.5 mm on ALL 3 axes means deep piece penetration!
+            # Only invoke BVH triangle-triangle overlap when AABBs deeply overlap (> 6.5 mm on all 3 axes)
             if ov_x > 6.5 and ov_y > 6.5 and ov_z > 6.5:
-                deep_overlap += 1
-    st4 = PASS if (dup_overlap == 0 and deep_overlap == 0) else (FAIL if dup_overlap > 0 else WARNING)
+                ti = _get_shrunk_bvh(i)
+                tj = _get_shrunk_bvh(j)
+                if ti is not None and tj is not None:
+                    ov_tris = ti.overlap(tj)
+                    if len(ov_tris) >= 12:
+                        deep_overlap += 1
+                        bvh_overlap_pairs.append(f"{pieces[i].name}↔{pieces[j].name}({len(ov_tris)}tri)")
+                else:
+                    deep_overlap += 1
+    st4 = PASS if (dup_overlap == 0 and deep_overlap == 0) else (FAIL if (dup_overlap > 0 or bvh_overlap_pairs) else WARNING)
     checks.append(QACheckItem(
-        "piece_intersection", "Gerçek Parça Kesişim Kontrolü", st4,
-        "Çakışan veya iç içe giren parça yok."
+        "piece_intersection", "Gerçek Parça Kesişim Kontrolü (BVH)", st4,
+        "BVH üçgen kesişimi ve çakışan parça yok."
         if (dup_overlap == 0 and deep_overlap == 0)
-        else f"Kopya çakışma={dup_overlap}, derin iç içe geçiş={deep_overlap}"
+        else f"Kopya={dup_overlap}, BVH üçgen kesişimi={deep_overlap} {bvh_overlap_pairs[:3]}"
     ))
 
     # 5. Boolean success (no oversized/runaway blocks > model + 200mm)
@@ -432,6 +474,108 @@ def run_independent_mold_qa(
         st14 = WARNING
         d14 = f"Montaj sırası uyarısı: {exc}"
     checks.append(QACheckItem("assembly_order", "Montaj & Söküm Sırası", st14, d14))
+
+    # 15. v3.1.0: Real 3D Mold Enclosure & Missing-Quarter/Octant Detection
+    missing_octants: List[str] = []
+    mid = (m_lo + m_hi) * 0.5
+    oct_labels = ("Alt-Ön-Sol", "Alt-Ön-Sağ", "Alt-Arka-Sol", "Alt-Arka-Sağ",
+                  "Üst-Ön-Sol", "Üst-Ön-Sağ", "Üst-Arka-Sol", "Üst-Arka-Sağ")
+    oct_idx = 0
+    for iz in (0, 1):
+        z0 = m_lo.z if iz == 0 else mid.z
+        z1 = mid.z if iz == 0 else m_hi.z
+        for iy in (0, 1):
+            y0 = m_lo.y if iy == 0 else mid.y
+            y1 = mid.y if iy == 0 else m_hi.y
+            for ix in (0, 1):
+                x0 = m_lo.x if ix == 0 else mid.x
+                x1 = mid.x if ix == 0 else m_hi.x
+                oct_vol = max(1e-3, (x1 - x0) * (y1 - y0) * (z1 - z0))
+                oct_c = Vector(((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5))
+                covered = 0.0
+                center_covered = False
+                for plo, phi in p_aabbs:
+                    ox = max(0.0, min(phi.x, x1) - max(plo.x, x0))
+                    oy = max(0.0, min(phi.y, y1) - max(plo.y, y0))
+                    oz = max(0.0, min(phi.z, z1) - max(plo.z, z0))
+                    covered += ox * oy * oz
+                    if plo.x <= oct_c.x <= phi.x and plo.y <= oct_c.y <= phi.y and plo.z <= oct_c.z <= phi.z:
+                        center_covered = True
+                if (not center_covered) or (covered < oct_vol * 0.50):
+                    missing_octants.append(oct_labels[oct_idx])
+                oct_idx += 1
+    expected_solid = max(1.0, box_vol - s_vol)
+    fill_ratio = total_mold_vol / expected_solid
+    st15 = PASS if (not missing_octants and fill_ratio >= 0.55) else FAIL
+    checks.append(QACheckItem(
+        "cavity_enclosure_3d", "3D Kalıp Kapsama & Eksik Blok Kontrolü", st15,
+        f"Tüm 8 oktant dolu (doluluk=%{fill_ratio * 100:.1f})."
+        if st15 == PASS
+        else f"EKSİK KALIP BÖLGESİ tespit edildi! Boş oktantlar={missing_octants}, doluluk=%{fill_ratio * 100:.1f}"
+    ))
+
+    # 16. v3.3.0: Full Swept-Volume Pull-Path Collision Test (5-step BVH sweep along outward pull vector!)
+    swept_hits: List[str] = []
+    try:
+        from mathutils.bvhtree import BVHTree
+        bm_s = bmesh.new()
+        bm_s.from_mesh(source.data)
+        bm_s.transform(amo._true_matrix_world(source))
+        src_bvh = BVHTree.FromBMesh(bm_s)
+        bm_s.free()
+
+        mold_center = (m_lo + m_hi) * 0.5
+        sweep_dist = max(m_size.length * 0.35, 15.0)
+        for p, (plo, phi) in zip(pieces, p_aabbs):
+            pc = (plo + phi) * 0.5
+            dvec = pc - mold_center
+            # Dominant cardinal pull direction
+            ax = max(range(3), key=lambda k: abs(dvec[k]))
+            pull_dir = Vector((0.0, 0.0, 0.0))
+            pull_dir[ax] = 1.0 if dvec[ax] >= 0.0 else -1.0
+            # Sample vertices of piece (capped to 400 for fast real-time speed)
+            mw_p = amo._true_matrix_world(p)
+            verts = p.data.vertices
+            step_v = max(1, len(verts) // 400)
+            sample_pts = [mw_p @ verts[i].co for i in range(0, len(verts), step_v)]
+            # Check intermediate sweep steps (20%, 50%, 80% of pull distance) for deep penetration into source mesh
+            hit_deep = 0
+            for frac in (0.20, 0.50, 0.80):
+                shift = pull_dir * (sweep_dist * frac)
+                for pt in sample_pts:
+                    q = pt + shift
+                    if s_lo.x + 1.0 <= q.x <= s_hi.x - 1.0 and s_lo.y + 1.0 <= q.y <= s_hi.y - 1.0 and s_lo.z + 1.0 <= q.z <= s_hi.z - 1.0:
+                        loc, nrm, _idx, dist = src_bvh.find_nearest(q)
+                        if loc is not None and dist > 0.8 and (q - loc).dot(nrm) < -0.5:
+                            hit_deep += 1
+                            break
+                if hit_deep > 0:
+                    break
+            if hit_deep > 0:
+                swept_hits.append(p.name)
+    except Exception:
+        pass
+    st16 = PASS if not swept_hits else WARNING
+    checks.append(QACheckItem(
+        "swept_volume_clearance", "Tam Süpürme Hacmi Çarpışma Testi", st16,
+        f"Tüm {len(pieces)} parça dışa çekiş süpürme yolunda çarpışmasız."
+        if not swept_hits
+        else f"Süpürme yolunda ürünle örtüşme şüphesi: {', '.join(swept_hits[:4])}"
+    ))
+
+    # 17. v4.1.0: Sealing & Leak Risk Audit (real sealing_engine + leak_engine.estimate_leak_risk)
+    try:
+        from . import leak_engine, sealing_engine
+        srep = sealing_engine.analyze_sealing(source, props)
+        m_mat = str(getattr(props, "mold_material_id", "PLA")) if props is not None else "PLA"
+        c_mat = str(getattr(props, "casting_material_id", "EPOXY")) if props is not None else "EPOXY"
+        lrep = leak_engine.estimate_leak_risk(srep, None, None, None, m_mat, c_mat)
+        st17 = lrep.status if lrep.status in (PASS, WARNING, FAIL) else PASS
+        d17 = f"Sızıntı risk skoru={lrep.score}/100 ({st17})"
+    except Exception as exc:
+        st17 = WARNING
+        d17 = f"Sızdırmazlık denetimi uyarısı: {exc}"
+    checks.append(QACheckItem("sealing_audit", "Sızdırmazlık & Sızıntı Denetimi", st17, d17))
 
     has_fail = any(c.status == FAIL for c in checks)
     has_warn = any(c.status == WARNING for c in checks)

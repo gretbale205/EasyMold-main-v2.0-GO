@@ -185,8 +185,11 @@ def apply_plane_specs_to_mold(
     source: Any = None,
     group_uuid: Optional[str] = None,
     sync_hardware: bool = True,
+    target_piece_names: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Apply explicit CutPlaneSpecs onto existing mold pieces without corruption, then auto-sync pins & bolts!"""
+    """Apply explicit CutPlaneSpecs onto existing mold pieces without corruption, then auto-sync pins & bolts!
+    v3.2.0: When `target_piece_names` is provided, ONLY those locked pieces are split (local region cut)!
+    """
     ctx = context if context is not None else bpy.context
     real_src = amo.resolve_real_source(ctx, source)
     coll = amo.resolve_mold_group(context=ctx, source=real_src, group_uuid=group_uuid)
@@ -331,8 +334,8 @@ def apply_plane_specs_to_mold(
     safe_planes: List[parting_line_engine.CutPlaneSpec] = []
     nudged_count = 0
     for pl in planes:
-        orig = pl.origin.copy()
-        n = pl.normal.normalized()
+        orig = Vector(pl.origin).copy()
+        n = Vector(pl.normal).normalized()
         # Check if plane normal is nearly axis-aligned
         dom_ax = max(range(3), key=lambda k: abs(n[k]))
         if abs(n[dom_ax]) > 0.98 and existing_bolts_chk:
@@ -354,12 +357,16 @@ def apply_plane_specs_to_mold(
     max_pieces = 256
     cur_pieces: List[Any] = list(pieces)
 
+    target_set = set(target_piece_names) if target_piece_names else None
     for pl in safe_planes:
         # Check safety cap ONLY between planes — NEVER mid-plane (fixes partial-Y-cut bug in test kalıp model.blend!)
         if len(cur_pieces) >= max_pieces:
             break
         nxt_pieces: List[Any] = []
         for p_obj in cur_pieces:
+            if target_set is not None and p_obj.name not in target_set:
+                nxt_pieces.append(p_obj)
+                continue
             p_lo, p_hi = amo._aabb_world(p_obj)
             if _plane_intersects_aabb(pl.origin, pl.normal, p_lo, p_hi):
                 subs = _fast_bisect_split(p_obj, pl.origin, pl.normal, coll)
@@ -563,3 +570,209 @@ def apply_cut_tools_to_mold(
     if res.get("ok") and remove_tools_after:
         clear_cut_tools()
     return res
+
+
+def _analyze_mating_seam(obj_a: Any, obj_b: Any) -> Optional[Dict[str, Any]]:
+    """Analyze the shared mating seam plane between two touching mold pieces."""
+    lo_a, hi_a = amo._aabb_world(obj_a)
+    lo_b, hi_b = amo._aabb_world(obj_b)
+    ov = [min(hi_a[k], hi_b[k]) - max(lo_a[k], lo_b[k]) for k in range(3)]
+    # Touching seam has small overlap/gap on 1 axis and large overlap on the other 2 axes
+    if min(ov) < -2.0:
+        return None
+    seam_ax = min(range(3), key=lambda k: ov[k])
+    u_ax, v_ax = [k for k in range(3) if k != seam_ax]
+    if ov[u_ax] < 6.0 or ov[v_ax] < 6.0:
+        return None
+    u_lo = max(lo_a[u_ax], lo_b[u_ax])
+    u_hi = min(hi_a[u_ax], hi_b[u_ax])
+    v_lo = max(lo_a[v_ax], lo_b[v_ax])
+    v_hi = min(hi_a[v_ax], hi_b[v_ax])
+    ca = (lo_a[seam_ax] + hi_a[seam_ax]) * 0.5
+    cb = (lo_b[seam_ax] + hi_b[seam_ax]) * 0.5
+    seam_coord = (hi_a[seam_ax] + lo_b[seam_ax]) * 0.5 if ca < cb else (lo_a[seam_ax] + hi_b[seam_ax]) * 0.5
+    normal_a_to_b = Vector((0.0, 0.0, 0.0))
+    normal_a_to_b[seam_ax] = 1.0 if cb >= ca else -1.0
+    center = Vector((0.0, 0.0, 0.0))
+    center[seam_ax] = seam_coord
+    center[u_ax] = (u_lo + u_hi) * 0.5
+    center[v_ax] = (v_lo + v_hi) * 0.5
+    return {
+        "seam_axis": seam_ax,
+        "u_axis": u_ax,
+        "v_axis": v_ax,
+        "seam_coord": seam_coord,
+        "normal_a_to_b": normal_a_to_b,
+        "center": center,
+        "u_span": u_hi - u_lo,
+        "v_span": v_hi - v_lo,
+        "contact_area_mm2": round((u_hi - u_lo) * (v_hi - v_lo), 1),
+    }
+
+
+def _make_joint_prism(
+    name: str,
+    seam: Dict[str, Any],
+    *,
+    kind: str,
+    clearance_mm: float = 0.0,
+    depth_mm: float = 4.0,
+    coll: Any = None,
+) -> Any:
+    """Build a watertight 3D joint prism (TONGUE_GROOVE, DOVETAIL, or GLUE_CHANNEL) aligned to `seam`."""
+    n = seam["normal_a_to_b"].normalized()
+    u_ax = seam["u_axis"]
+    v_ax = seam["v_axis"]
+    u_vec = Vector((1.0 if u_ax == 0 else 0.0, 1.0 if u_ax == 1 else 0.0, 1.0 if u_ax == 2 else 0.0))
+    v_vec = Vector((1.0 if v_ax == 0 else 0.0, 1.0 if v_ax == 1 else 0.0, 1.0 if v_ax == 2 else 0.0))
+    c = seam["center"]
+    clr = max(0.0, float(clearance_mm))
+    d = max(1.5, float(depth_mm)) + clr
+    length_v = max(4.0, min(seam["v_span"] * 0.45, 24.0)) + clr * 2.0
+    neck_w = max(3.0, min(seam["u_span"] * 0.22, 10.0)) + clr * 2.0
+    head_w = (neck_w * 1.45) if kind == "DOVETAIL" else neck_w
+    if kind == "GLUE_CHANNEL":
+        neck_w = 2.2 + clr * 2.0
+        head_w = neck_w
+        d = 1.4 + clr
+
+    embed = 0.6  # Embed across seam to guarantee zero coplanar Boolean skin!
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    try:
+        # 8-vertex trapezoidal prism (neck at seam - embed, head at seam + d)
+        hv = length_v * 0.5
+        hn = neck_w * 0.5
+        hh = head_w * 0.5
+        pts = [
+            c - n * embed - u_vec * hn - v_vec * hv,
+            c - n * embed + u_vec * hn - v_vec * hv,
+            c - n * embed + u_vec * hn + v_vec * hv,
+            c - n * embed - u_vec * hn + v_vec * hv,
+            c + n * d - u_vec * hh - v_vec * hv,
+            c + n * d + u_vec * hh - v_vec * hv,
+            c + n * d + u_vec * hh + v_vec * hv,
+            c + n * d - u_vec * hh + v_vec * hv,
+        ]
+        vs = [bm.verts.new(p) for p in pts]
+        bm.faces.new((vs[0], vs[3], vs[2], vs[1]))
+        bm.faces.new((vs[4], vs[5], vs[6], vs[7]))
+        bm.faces.new((vs[0], vs[1], vs[5], vs[4]))
+        bm.faces.new((vs[1], vs[2], vs[6], vs[5]))
+        bm.faces.new((vs[2], vs[3], vs[7], vs[6]))
+        bm.faces.new((vs[3], vs[0], vs[4], vs[7]))
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    if coll is not None:
+        coll.objects.link(obj)
+    return obj
+
+
+def join_selected_mold_pieces(
+    piece_objs: List[Any],
+    *,
+    mode: str = "UNION",
+    glue_clearance_mm: float = 0.25,
+    lock_depth_mm: float = 4.0,
+    context: Any = None,
+) -> Dict[str, Any]:
+    """v3.4.0 True Geometric Piece Joining & Mechanical Interlock Engine:
+    - `UNION`: Real watertight Boolean UNION (NEVER bpy.ops.object.join!) with manifold check.
+    - `TONGUE_GROOVE`: Male-female tongue & groove interlock along mating seam.
+    - `DOVETAIL`: Trapezoidal dovetail mechanical lock along mating seam.
+    - `GLUE_CHANNEL`: Recessed adhesive channel + calibrated glue clearance along mating seam.
+    """
+    from . import mold_boolean_engine, mold_revision_engine
+
+    pieces = [o for o in (piece_objs or []) if o is not None and o.type == 'MESH']
+    if len(pieces) < 2:
+        return {"ok": False, "summary_tr": "Birleştirme veya kilit eklemek için en az 2 kalıp parçası seçin."}
+
+    coll = pieces[0].users_collection[0] if pieces[0].users_collection else bpy.context.scene.collection
+    if coll.name.startswith("EM_AutoMold_"):
+        mold_revision_engine.save_mold_version(coll, label=f"pre_join_{mode.lower()}")
+
+    m = str(mode or "UNION").upper()
+    seam = _analyze_mating_seam(pieces[0], pieces[1])
+
+    if m == "UNION":
+        base = pieces[0]
+        merged = 0
+        for other in pieces[1:]:
+            bres = mold_boolean_engine.safe_boolean(base, other, 'UNION', prefer_manifold=True)
+            if not bres.ok:
+                return {"ok": False, "summary_tr": f"Gerçek Boolean UNION başarısız ({base.name} + {other.name}): {bres.reason}"}
+            old_m = other.data
+            bpy.data.objects.remove(other, do_unlink=True)
+            if old_m.users == 0:
+                bpy.data.meshes.remove(old_m)
+            merged += 1
+        open_e = utils.open_edges(base.data)
+        return {
+            "ok": open_e == 0,
+            "mode": "UNION",
+            "merged_count": merged,
+            "result_object": base.name,
+            "open_edges": open_e,
+            "seam_analysis": seam,
+            "summary_tr": f"Gerçek Boolean UNION tamamlandı: {merged + 1} parça -> {base.name} (açık kenar={open_e}).",
+        }
+
+    if seam is None:
+        return {"ok": False, "summary_tr": "Seçili parçalar arasında geçerli bir temas yüzeyi bulunamadı."}
+
+    obj_a, obj_b = pieces[0], pieces[1]
+    if m in ("TONGUE_GROOVE", "DOVETAIL"):
+        male_prism = _make_joint_prism(f"_EM_JointMale_{m}", seam, kind=m, clearance_mm=0.0, depth_mm=lock_depth_mm, coll=coll)
+        fem_prism = _make_joint_prism(f"_EM_JointFem_{m}", seam, kind=m, clearance_mm=glue_clearance_mm, depth_mm=lock_depth_mm + 0.3, coll=coll)
+        try:
+            r_a = mold_boolean_engine.safe_boolean(obj_a, male_prism, 'UNION', prefer_manifold=True)
+            r_b = mold_boolean_engine.safe_boolean(obj_b, fem_prism, 'DIFFERENCE', prefer_manifold=True)
+        finally:
+            for tmp in (male_prism, fem_prism):
+                tm = tmp.data
+                bpy.data.objects.remove(tmp, do_unlink=True)
+                if tm.users == 0:
+                    bpy.data.meshes.remove(tm)
+        open_a = utils.open_edges(obj_a.data)
+        open_b = utils.open_edges(obj_b.data)
+        ok = bool(r_a.ok and r_b.ok and open_a == 0 and open_b == 0)
+        return {
+            "ok": ok,
+            "mode": m,
+            "seam_analysis": seam,
+            "open_edges": open_a + open_b,
+            "summary_tr": f"{m} kilidi uygulandı ({obj_a.name} ↔ {obj_b.name}, temas={seam['contact_area_mm2']} mm², boşluk={glue_clearance_mm:.2f} mm, açık kenar={open_a + open_b}).",
+        }
+
+    if m == "GLUE_CHANNEL":
+        # Symmetric glue channel carved into BOTH mating faces + glue clearance
+        ch_a = _make_joint_prism("_EM_GlueCh_A", seam, kind="GLUE_CHANNEL", clearance_mm=glue_clearance_mm, depth_mm=1.4, coll=coll)
+        seam_rev = dict(seam)
+        seam_rev["normal_a_to_b"] = -seam["normal_a_to_b"]
+        ch_b = _make_joint_prism("_EM_GlueCh_B", seam_rev, kind="GLUE_CHANNEL", clearance_mm=glue_clearance_mm, depth_mm=1.4, coll=coll)
+        try:
+            r_a = mold_boolean_engine.safe_boolean(obj_a, ch_b, 'DIFFERENCE', prefer_manifold=True)
+            r_b = mold_boolean_engine.safe_boolean(obj_b, ch_a, 'DIFFERENCE', prefer_manifold=True)
+        finally:
+            for tmp in (ch_a, ch_b):
+                tm = tmp.data
+                bpy.data.objects.remove(tmp, do_unlink=True)
+                if tm.users == 0:
+                    bpy.data.meshes.remove(tm)
+        open_a = utils.open_edges(obj_a.data)
+        open_b = utils.open_edges(obj_b.data)
+        ok = bool(r_a.ok and r_b.ok and open_a == 0 and open_b == 0)
+        return {
+            "ok": ok,
+            "mode": "GLUE_CHANNEL",
+            "seam_analysis": seam,
+            "open_edges": open_a + open_b,
+            "summary_tr": f"Yapıştırıcı kanalı açıldı ({obj_a.name} ↔ {obj_b.name}, boşluk={glue_clearance_mm:.2f} mm, açık kenar={open_a + open_b}).",
+        }
+
+    return {"ok": False, "summary_tr": f"Bilinmeyen birleştirme modu: {m}"}

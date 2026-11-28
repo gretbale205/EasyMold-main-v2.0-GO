@@ -306,7 +306,10 @@ def score_variants(
             c4_mat = max(0.0, min(100.0, 100.0 * (min_vol * density) / (var_vol * density)))
 
         p_cnt = max(int(_field(r, "actual_pieces", m.get("actual_pieces", 2))), 1)
-        c5_parts = max(20.0, min(100.0, 100.0 - max(0, p_cnt - 2) * 10.0))
+        # v3.8.0: Physical demoldability STRICTLY dominates part-count simplicity!
+        # A locked 2-piece mold MUST NEVER earn a simplicity bonus over a demoldable multi-piece mold.
+        demold_failed = (str(stage_sum["demold"]).upper() == FAIL)
+        c5_parts = 0.0 if demold_failed else max(20.0, min(100.0, 100.0 - max(0, p_cnt - 2) * 10.0))
 
         c6_wall = 0.6 * _status_points(stage_sum["wall"]) + 0.4 * _status_points(stage_sum["gate"])
 
