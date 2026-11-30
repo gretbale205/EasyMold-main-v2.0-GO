@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Eddy Moncada Garcia
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import json
 import textwrap
 import bpy
 from . import (animation_engine, auto_mold_orchestrator, cut_optimizer, demolding_engine, export, export_gate,
@@ -133,9 +134,13 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_xyz.operator("object.easymold_draft_add_axis_cut", text="+Y Kes", icon='AXIS_FRONT').axis = 'Y'
         r_xyz.operator("object.easymold_draft_add_axis_cut", text="+Z Kes", icon='AXIS_TOP').axis = 'Z'
 
+        r_smart = layout.row()
+        r_smart.scale_y = 1.35
+        r_smart.operator("object.easymold_generate_adaptive_regional", text="Anatomik / Serbest Açılı Akıllı Kalıp", icon='MOD_EXPLODE')
+
         r_build = layout.row()
-        r_build.scale_y = 1.3
-        r_build.operator("object.easymold_confirm_build_mold", text="3. Kalıbı Oluştur", icon='MOD_BUILD')
+        r_build.scale_y = 1.2
+        r_build.operator("object.easymold_confirm_build_mold", text="3. Kalıbı Oluştur (Basit / Hızlı)", icon='MOD_BUILD')
 
         r_rev = layout.row(align=True)
         r_rev.scale_y = 1.15
@@ -154,6 +159,7 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_exp.operator("object.easymold_wizard_explode_toggle", text="Patlat", icon='MOD_EXPLODE').explode = True
         r_exp.operator("object.easymold_wizard_explode_toggle", text="Birleştir", icon='SNAP_ON').explode = False
         r_exp.operator("object.easymold_draft_heatmap", text="Isı", icon='COLOR')
+        r_exp.operator("object.easymold_paint_anatomical_regions", text="Bölge", icon='GROUP_VCOL')
 
         r_bed = layout.row(align=True)
         r_bed.operator("object.easymold_wizard_print_layout", text="Yatay Diz (Baskı)", icon='MESH_GRID').arrange = True
@@ -176,6 +182,12 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         # v3.2.0 & v3.4.0: Minimum-Piece Auto-Optimizer + Selected Pieces True Geometric Join / Interlocks
         b_opt = layout.box()
         b_opt.operator("object.easymold_optimize_min_demoldable", text="En Az Parçayla Optimize Et (2→4→Lokal)", icon='AUTO')
+        b_opt.operator("object.easymold_generate_regional_freeform_mold", text="Bölgesel & Serbest Kalıp (QA Onaylı)", icon='MOD_EXPLODE')
+        b_opt.operator("object.easymold_freeform_cut_selected_piece", text="Seçili Parçaları Çizgilerle Kes (X/Y/Z/Simetrik)", icon='SCULPTMODE_HLT')
+        r_v6 = b_opt.row(align=True)
+        r_v6.operator("object.easymold_draft_prototype_test", text="Taslak Test (G1–G7)", icon='VIEWZOOM')
+        r_v6.operator("object.easymold_hybrid_compare_workflows", text="Hibrit 3-Yöntem", icon='PRESET')
+        b_opt.operator("object.easymold_build_silicone_mother_mold", text="Silikon + Mother Mold Kabuğu Oluştur", icon='MOD_SOLIDIFY')
         r_jn = b_opt.row(align=True)
         r_jn.prop(props, "merge_joint_mode", text="")
         r_jn.prop(props, "merge_glue_clearance_mm", text="mm")
@@ -193,8 +205,23 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         short_adv = getattr(scene, "easymold_wizard_short_advice", "")
         if short_st:
             sbox = layout.box()
-            sbox.alert = ("FAIL" in short_st or "Hata" in short_st)
+            sbox.alert = ("FAIL" in short_st or "Hata" in short_st or "ENGELLENDİ" in short_st)
             _wrap_label(sbox, short_st[:160], icon='ERROR' if sbox.alert else 'INFO', width=36)
+        # v7.0.0: Display compared adaptive candidates & alternatives when available
+        cand_raw = scene.get("easymold_adaptive_candidates_json", "")
+        if cand_raw:
+            try:
+                cdata = json.loads(cand_raw)
+                alts = cdata.get("alternatives") or []
+                if alts:
+                    cbox = layout.box()
+                    cbox.label(text=f"Kıyaslanan Adaylar ({len(cdata.get('candidates', []))}):", icon='PRESET')
+                    for a in alts[:2]:
+                        st_lbl = "PASS" if a.get("production_ready") else ("ALT" if a.get("recommended_operator") else "FAIL")
+                        pcs_lbl = f"{a.get('piece_count')}p" if a.get("piece_count") else "Silikon"
+                        _wrap_label(cbox, f"[{st_lbl}] {a.get('title_tr', a.get('strategy_id', ''))[:42]} ({pcs_lbl})", width=36)
+            except Exception:
+                pass
         if short_adv:
             abox = layout.box()
             _wrap_label(abox, f"Öneri: {short_adv[:120]}", icon='LIGHT', width=36)

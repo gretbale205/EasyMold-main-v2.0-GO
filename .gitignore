@@ -1,8 +1,0 @@
-# Blender files and the build output
-*.blend
-*.blend1
-*.zip
-__pycache__/
-
-# Test output
-tests/out/

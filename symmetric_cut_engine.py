@@ -22,7 +22,10 @@ from . import (
     auto_mold_orchestrator as amo,
     cutting_engine,
     draft_heatmap_engine,
+    geometric_accessibility_engine as gae,
+    memory_manager,
     parting_line_engine,
+    robust_predicates,
     utils,
 )
 
@@ -391,7 +394,11 @@ def apply_plane_specs_to_mold(
         p["easymold_obj_role"] = "MOLD_PART"
         p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
 
-    # v2.6.0 Anti-Fragmentation: Automatically merge tiny sliver crumbs into their largest touching neighbor!
+    # v4.4.0: Separate any disconnected mesh islands created by slicing across curved cavities BEFORE sliver merging!
+    sep_res = separate_loose_islands(coll, min_island_vol_mm3=50.0)
+    new_pieces = amo.get_group_pieces(coll)
+
+    # v2.6.0 + v4.4.0 Anti-Fragmentation: Merge tiny sliver crumbs ONLY when they physically fuse into 1 single island!
     props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
     sliver_pct = float(getattr(props, "merge_sliver_pct", 2.0)) if props is not None else 2.0
     merged_slivers = 0
@@ -431,6 +438,166 @@ def apply_plane_specs_to_mold(
     }
 
 
+def count_mesh_islands(mesh: Any) -> int:
+    """Count disconnected topological vertex-edge islands in `mesh` (v4.4.0)."""
+    if mesh is None or len(mesh.vertices) == 0:
+        return 0
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        visited = set()
+        islands = 0
+        for v in bm.verts:
+            if v.index in visited:
+                continue
+            islands += 1
+            stack = [v]
+            visited.add(v.index)
+            while stack:
+                cur = stack.pop()
+                for e in cur.link_edges:
+                    oth = e.other_vert(cur)
+                    if oth.index not in visited:
+                        visited.add(oth.index)
+                        stack.append(oth)
+        return islands
+    finally:
+        bm.free()
+
+
+def separate_loose_islands(
+    coll: Any,
+    *,
+    min_island_vol_mm3: float = 50.0,
+) -> Dict[str, Any]:
+    """v4.4.0: Separate every multi-island mold piece into clean single-island objects
+    and discard microscopic Boolean dust (< min_island_vol_mm3). Eliminates the v4.blend
+    bug where 4-13 disconnected chunks stayed glued inside a single mold object!
+    """
+    if coll is None:
+        return {"ok": False, "separated_objects": 0, "new_pieces_created": 0, "dust_removed": 0}
+
+    gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
+    pieces = list(amo.get_group_pieces(coll))
+    separated_objs = 0
+    created_cnt = 0
+    dust_removed = 0
+
+    for p_obj in pieces:
+        if p_obj is None or getattr(p_obj, "data", None) is None or len(p_obj.data.polygons) == 0:
+            continue
+        if count_mesh_islands(p_obj.data) <= 1:
+            continue
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(p_obj.data)
+            bm.verts.ensure_lookup_table()
+            bm.faces.ensure_lookup_table()
+            visited = set()
+            comp_face_sets = []
+            for v in bm.verts:
+                if v.index in visited:
+                    continue
+                stack = [v]
+                visited.add(v.index)
+                fset = set()
+                while stack:
+                    cur = stack.pop()
+                    for f in cur.link_faces:
+                        fset.add(f.index)
+                    for e in cur.link_edges:
+                        oth = e.other_vert(cur)
+                        if oth.index not in visited:
+                            visited.add(oth.index)
+                            stack.append(oth)
+                if fset:
+                    comp_face_sets.append(fset)
+
+            if len(comp_face_sets) <= 1:
+                continue
+
+            # Build individual clean meshes for each connected island
+            island_meshes = []
+            for f_indices in comp_face_sets:
+                sub_bm = bmesh.new()
+                v_map = {}
+                for fi in f_indices:
+                    f = bm.faces[fi]
+                    new_vs = []
+                    for fv in f.verts:
+                        nv = v_map.get(fv.index)
+                        if nv is None:
+                            nv = sub_bm.verts.new(fv.co.copy())
+                            v_map[fv.index] = nv
+                        new_vs.append(nv)
+                    try:
+                        sub_bm.faces.new(new_vs)
+                    except ValueError:
+                        pass
+                bmesh.ops.recalc_face_normals(sub_bm, faces=sub_bm.faces[:])
+                vol = abs(float(sub_bm.calc_volume(signed=True))) if len(sub_bm.faces) >= 4 else 0.0
+                if len(sub_bm.faces) >= 4:
+                    nm = bpy.data.meshes.new(f"{p_obj.name}_isl")
+                    sub_bm.to_mesh(nm)
+                    nm.update()
+                    island_meshes.append((vol, nm))
+                sub_bm.free()
+
+            if not island_meshes:
+                continue
+            island_meshes.sort(key=lambda x: x[0], reverse=True)
+            # Keep largest island + all substantial islands (>= min_island_vol_mm3); discard dust
+            kept = [island_meshes[0]]
+            for vol, nm in island_meshes[1:]:
+                if vol >= float(min_island_vol_mm3):
+                    kept.append((vol, nm))
+                else:
+                    bpy.data.meshes.remove(nm)
+                    dust_removed += 1
+
+            # Replace original object's mesh with largest island
+            old_m = p_obj.data
+            p_obj.data = kept[0][1]
+            kept[0][1].name = old_m.name
+            if old_m.users == 0:
+                bpy.data.meshes.remove(old_m)
+
+            # Create separate objects for every additional real island
+            for idx_k, (_vk, nm) in enumerate(kept[1:], 1):
+                no = bpy.data.objects.new(f"{p_obj.name}_Sep{idx_k}", nm)
+                no.matrix_world = p_obj.matrix_world.copy()
+                no[amo.GROUP_UUID_PROP] = gid
+                no["easymold_is_piece"] = True
+                no["easymold_obj_role"] = "MOLD_PART"
+                no["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+                if p_obj.data.materials:
+                    no.data.materials.append(p_obj.data.materials[0])
+                coll.objects.link(no)
+                created_cnt += 1
+            separated_objs += 1
+        finally:
+            bm.free()
+
+    # Cleanly renumber all pieces
+    final_pcs = amo.get_group_pieces(coll)
+    for idx, p in enumerate(final_pcs, 1):
+        p.name = f"EM_AutoMold_Part_{idx:02d}"
+        p[amo.GROUP_UUID_PROP] = gid
+        p["easymold_is_piece"] = True
+        p["easymold_obj_role"] = "MOLD_PART"
+
+    return {
+        "ok": True,
+        "separated_objects": separated_objs,
+        "new_pieces_created": created_cnt,
+        "dust_removed": dust_removed,
+        "piece_count": len(final_pcs),
+        "summary_tr": f"Adacık ayrıştırma: {separated_objs} çok-adacıklı parça ayrıldı (+{created_cnt} temiz parça, {dust_removed} mikro-kırıntı silindi).",
+    }
+
+
 def consolidate_sliver_pieces(
     coll: Any,
     *,
@@ -438,8 +605,10 @@ def consolidate_sliver_pieces(
     min_dim_mm: float = 7.0,
     max_parts: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """v2.6.0 Anti-Fragmentation Engine: Merge tiny puzzle slivers (< min_vol_pct% or < min_dim_mm)
-    into their largest touching neighbor via watertight MANIFOLD/EXACT UNION!"""
+    """v2.6.0 + v4.4.0 Anti-Fragmentation Engine: Merge tiny puzzle slivers (< min_vol_pct% or < min_dim_mm)
+    into their largest PHYSICALLY TOUCHING neighbor via watertight MANIFOLD/EXACT UNION — STRICTLY enforcing
+    `count_mesh_islands(new_m) == 1` so disconnected Frankenstein multi-island clumps can NEVER be created!
+    """
     if coll is None:
         return {"ok": False, "merged_count": 0, "piece_count": 0, "summary_tr": "Kalıp koleksiyonu yok."}
 
@@ -448,6 +617,7 @@ def consolidate_sliver_pieces(
     try_solvers = [s for s in ('MANIFOLD', 'EXACT', 'FLOAT') if s in solvers] or ['EXACT']
 
     merged_count = 0
+    unmergeable = set()
     for _pass in range(64):
         pcs = amo.get_group_pieces(coll)
         if len(pcs) <= 2:
@@ -466,10 +636,11 @@ def consolidate_sliver_pieces(
         vol_thresh = min(tot_vol * (float(min_vol_pct) / 100.0), avg_vol * 0.25)
         info.sort(key=lambda x: x[0])
 
-        # Find smallest piece that is a true sliver (thin < min_dim_mm, tiny < 2 cm³,
-        # or < 25% of average piece volume & < min_vol_pct% of total) OR exceeds max_parts budget
+        # Find smallest piece that is a true sliver OR exceeds max_parts budget (skipping already-unmergeable ones)
         candidate = None
         for vol, min_d, p, lo, hi in info:
+            if p.name in unmergeable:
+                continue
             is_sliver = (vol < vol_thresh) or (vol < 1500.0 and min_vol_pct > 0.0) or (min_d < float(min_dim_mm))
             over_budget = (max_parts is not None and len(pcs) > int(max_parts))
             if is_sliver or over_budget:
@@ -479,54 +650,61 @@ def consolidate_sliver_pieces(
             break
 
         c_vol, _cd, c_obj, c_lo, c_hi = candidate
-        # Find largest touching neighbor (AABB overlaps within 1.5 mm)
+        # v4.4.0 Strict Touch Pre-Filter: pad=0.35 mm (NOT 1.5 mm air gap!)
         neighbors = []
         for n_vol, _nd, n_obj, n_lo, n_hi in info:
             if n_obj == c_obj:
                 continue
-            if amo._aabb_overlaps(c_lo, c_hi, n_lo, n_hi, pad=1.5):
+            if amo._aabb_overlaps(c_lo, c_hi, n_lo, n_hi, pad=0.35):
                 neighbors.append((n_vol, n_obj))
         if not neighbors:
-            break
+            unmergeable.add(c_obj.name)
+            continue
         neighbors.sort(key=lambda x: x[0], reverse=True)
-        target_obj = neighbors[0][1]
 
-        # Watertight Boolean UNION of c_obj into target_obj
-        pre_open = utils.open_edges(target_obj.data)
+        # Try touching neighbors in descending volume order; ONLY accept if result is 1 SINGLE CONNECTED ISLAND!
         merged_ok = False
-        for slv in try_solvers:
-            mod = target_obj.modifiers.new(name="EM_MergeSliver", type='BOOLEAN')
-            mod.operation = 'UNION'
-            mod.object = c_obj
-            mod.solver = slv
-            try:
-                dg = bpy.context.evaluated_depsgraph_get()
-                ev = target_obj.evaluated_get(dg)
-                new_m = bpy.data.meshes.new_from_object(ev)
-                target_obj.modifiers.remove(mod)
-                if len(new_m.polygons) >= 4 and utils.mesh_volume(new_m) > utils.mesh_volume(target_obj.data) * 0.95:
-                    if pre_open == 0 and utils.open_edges(new_m) > 0:
-                        bpy.data.meshes.remove(new_m)
-                        continue
-                    old_m = target_obj.data
-                    target_obj.data = new_m
-                    new_m.name = old_m.name
-                    if old_m.users == 0:
-                        bpy.data.meshes.remove(old_m)
-                    old_cm = c_obj.data
-                    bpy.data.objects.remove(c_obj, do_unlink=True)
-                    if old_cm.users == 0:
-                        bpy.data.meshes.remove(old_cm)
-                    merged_count += 1
-                    merged_ok = True
-                    break
-                else:
-                    bpy.data.meshes.remove(new_m)
-            except Exception:
-                if mod.name in target_obj.modifiers:
+        for _nv, target_obj in neighbors[:4]:
+            pre_open = utils.open_edges(target_obj.data)
+            for slv in try_solvers:
+                mod = target_obj.modifiers.new(name="EM_MergeSliver", type='BOOLEAN')
+                mod.operation = 'UNION'
+                mod.object = c_obj
+                mod.solver = slv
+                try:
+                    dg = bpy.context.evaluated_depsgraph_get()
+                    ev = target_obj.evaluated_get(dg)
+                    new_m = bpy.data.meshes.new_from_object(ev)
                     target_obj.modifiers.remove(mod)
+                    if len(new_m.polygons) >= 4 and utils.mesh_volume(new_m) > utils.mesh_volume(target_obj.data) * 0.95:
+                        if pre_open == 0 and utils.open_edges(new_m) > 0:
+                            bpy.data.meshes.remove(new_m)
+                            continue
+                        # v4.4.0 CRITICAL INVARIANT: Merged result MUST be 1 single connected solid (0 floating islands!)
+                        if count_mesh_islands(new_m) != 1:
+                            bpy.data.meshes.remove(new_m)
+                            continue
+                        old_m = target_obj.data
+                        target_obj.data = new_m
+                        new_m.name = old_m.name
+                        if old_m.users == 0:
+                            bpy.data.meshes.remove(old_m)
+                        old_cm = c_obj.data
+                        bpy.data.objects.remove(c_obj, do_unlink=True)
+                        if old_cm.users == 0:
+                            bpy.data.meshes.remove(old_cm)
+                        merged_count += 1
+                        merged_ok = True
+                        break
+                    else:
+                        bpy.data.meshes.remove(new_m)
+                except Exception:
+                    if mod.name in target_obj.modifiers:
+                        target_obj.modifiers.remove(mod)
+            if merged_ok:
+                break
         if not merged_ok:
-            break
+            unmergeable.add(c_obj.name)
 
     # Renumber remaining pieces cleanly
     final_pcs = amo.get_group_pieces(coll)
@@ -776,3 +954,137 @@ def join_selected_mold_pieces(
         }
 
     return {"ok": False, "summary_tr": f"Bilinmeyen birleştirme modu: {m}"}
+
+
+# ---------------------------------------------------------------------------
+# v4.7.0: Robust orient3d Plane Classification & Free-Angle PCA XYZ Cutting
+# ---------------------------------------------------------------------------
+
+def classify_mesh_against_plane(
+    obj: Any,
+    origin: Tuple[float, float, float],
+    normal: Tuple[float, float, float],
+) -> Dict[str, Any]:
+    """Classify every world vertex of `obj` against `(origin, normal)` using exact Shewchuk `orient3d`.
+
+    Returns counts (`pos_count`, `neg_count`, `coplanar_count`) and whether the plane cleanly
+    straddles the mesh (`intersects=True`).
+    """
+    co, _vn, _tris = memory_manager.get_world_arrays(obj)
+    if len(co) == 0:
+        return {"pos_count": 0, "neg_count": 0, "coplanar_count": 0, "intersects": False}
+    sides = robust_predicates.classify_points_against_plane(co, origin, normal)
+    n_pos = int((sides > 0).sum())
+    n_neg = int((sides < 0).sum())
+    n_cop = int((sides == 0).sum())
+    return {
+        "pos_count": n_pos,
+        "neg_count": n_neg,
+        "coplanar_count": n_cop,
+        "intersects": bool(n_pos > 0 and n_neg > 0),
+    }
+
+
+def add_free_angle_cut_tool(
+    source: Any,
+    origin: Tuple[float, float, float],
+    normal: Tuple[float, float, float],
+    *,
+    symmetric: bool = False,
+    mirror_axis: str = "X",
+    zone_id: str = "",
+    context: Any = None,
+) -> Dict[str, Any]:
+    """Create an arbitrary 3D free-angle `(rx, ry, rz)` cut plane tool aligned to `(origin, normal)`."""
+    coll = _ensure_cut_coll()
+    existing = list_cut_tools()
+    idx = len(existing) + 1
+    name = f"{CUT_TOOL_PREFIX}{idx:02d}"
+
+    n_vec = Vector((float(normal[0]), float(normal[1]), float(normal[2])))
+    if n_vec.length < 1e-8:
+        n_vec = Vector((0.0, 0.0, 1.0))
+    n_vec.normalize()
+    o_vec = Vector((float(origin[0]), float(origin[1]), float(origin[2])))
+
+    ctx = context if context is not None else bpy.context
+    real_src = amo.resolve_real_source(ctx, source)
+    if real_src is not None:
+        lo, hi = amo._aabb_world(real_src)
+        span = max((hi - lo).length * 0.9, 30.0)
+        center = (lo + hi) * 0.5
+    else:
+        span = 100.0
+        center = o_vec.copy()
+
+    obj = bpy.data.objects.new(name, _make_plane_wire_mesh(name, span))
+    _orient_plane_obj(obj, o_vec, n_vec)
+    obj.display_type = 'WIRE'
+    obj.hide_render = True
+    eul = obj.matrix_world.to_euler('XYZ')
+    obj["easymold_cut_axis"] = "FREE_XYZ"
+    obj["easymold_cut_angle_deg"] = round(math.degrees(n_vec.angle(Vector((0.0, 0.0, 1.0)))), 1)
+    obj["easymold_cut_euler_deg"] = (
+        round(math.degrees(eul.x), 1),
+        round(math.degrees(eul.y), 1),
+        round(math.degrees(eul.z), 1),
+    )
+    obj["easymold_cut_normal"] = (float(n_vec.x), float(n_vec.y), float(n_vec.z))
+    obj["easymold_cut_symmetric"] = bool(symmetric)
+    obj["easymold_cut_zone_id"] = str(zone_id)
+    coll.objects.link(obj)
+
+    created = [obj.name]
+    if symmetric:
+        m_origin = o_vec.copy()
+        m_norm = n_vec.copy()
+        ax_i = {"X": 0, "Y": 1, "Z": 2}.get(mirror_axis.upper(), 0)
+        m_origin[ax_i] = 2.0 * center[ax_i] - m_origin[ax_i]
+        m_norm[ax_i] = -m_norm[ax_i]
+        m_name = f"{name}_Mirror"
+        m_obj = bpy.data.objects.new(m_name, _make_plane_wire_mesh(m_name, span))
+        _orient_plane_obj(m_obj, m_origin, m_norm)
+        m_obj.display_type = 'WIRE'
+        m_obj.hide_render = True
+        m_obj["easymold_cut_axis"] = "FREE_XYZ"
+        m_obj["easymold_cut_normal"] = (float(m_norm.x), float(m_norm.y), float(m_norm.z))
+        m_obj["easymold_cut_zone_id"] = str(zone_id)
+        coll.objects.link(m_obj)
+        created.append(m_obj.name)
+
+    return {
+        "ok": True,
+        "created": created,
+        "origin": [round(o_vec.x, 2), round(o_vec.y, 2), round(o_vec.z, 2)],
+        "normal": [round(n_vec.x, 4), round(n_vec.y, 4), round(n_vec.z, 4)],
+        "euler_deg": list(obj["easymold_cut_euler_deg"]),
+    }
+
+
+def propose_pca_free_angle_cuts(source: Any, max_cuts: int = 4) -> Dict[str, Any]:
+    """Propose optimal free-angle `(rx, ry, rz)` cut planes aligned to each Hard Zone's local PCA normal."""
+    zrep = gae.analyze_easy_hard_zones(source)
+    proposals: List[Dict[str, Any]] = []
+    for hz in zrep.get("hard_zones", [])[: max(1, int(max_cuts))]:
+        origin = tuple(hz["center"])
+        normal = tuple(hz.get("pca_normal_axis") or hz.get("cut_normal") or (0.0, 0.0, 1.0))
+        cls_info = classify_mesh_against_plane(source, origin, normal)
+        if not cls_info["intersects"]:
+            normal = tuple(hz.get("cut_normal") or (1.0, 0.0, 0.0))
+            cls_info = classify_mesh_against_plane(source, origin, normal)
+        proposals.append({
+            "zone_id": hz["zone_id"],
+            "origin": list(origin),
+            "normal": list(normal),
+            "recommended_action": hz["recommended_action"],
+            "fraction_pct": hz["fraction_pct"],
+            "intersects_source": cls_info["intersects"],
+            "pos_verts": cls_info["pos_count"],
+            "neg_verts": cls_info["neg_count"],
+        })
+    return {
+        "ok": True,
+        "easy_zone_pct": zrep.get("easy_zone_pct", 0.0),
+        "hard_zone_pct": zrep.get("hard_zone_pct", 0.0),
+        "proposals": proposals,
+    }

@@ -24,15 +24,34 @@ SKIP = "SKIP"
 STRATEGY_MINIMAL = "MINIMAL"
 STRATEGY_SYMMETRIC = "SYMMETRIC"
 STRATEGY_SAFETY = "SAFETY"
+STRATEGY_FREEFORM = "FREEFORM_ARBITRARY"
+STRATEGY_SILICONE = "SILICONE_MASTER"
+
+
+@dataclass
+class ArbitraryPlaneSpec:
+    """v6.3.0 / v7.0.0: Arbitrary 3D cut plane `(origin, normal)` for non-XYZ parting & local cuts."""
+    origin: tuple            # (x, y, z) world coords
+    normal: tuple            # unit (nx, ny, nz)
+    label: str = "free_plane"
+    target_region: str = "GLOBAL"  # GLOBAL or local undercut cluster id
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "origin": [round(float(x), 3) for x in self.origin],
+            "normal": [round(float(x), 4) for x in self.normal],
+            "label": self.label,
+            "target_region": self.target_region,
+        }
 
 
 @dataclass
 class VariantConfig:
-    variant_id: str          # "V1_MINIMAL" / "V2_SYMMETRIC" / "V3_SAFETY"
-    strategy: str            # MINIMAL / SYMMETRIC / SAFETY
+    variant_id: str          # "V1_MINIMAL" / "V2_SYMMETRIC" / "V3_SAFETY" / "V4_FREEFORM_PCA"
+    strategy: str            # MINIMAL / SYMMETRIC / SAFETY / FREEFORM_ARBITRARY / SILICONE_MASTER
     name_en: str
     name_tr: str
-    split_axis: str          # X / Y / Z
+    split_axis: str          # X / Y / Z (cardinal fallback)
     target_parts: int        # 2 / 4 / 6 / 8
     cuts_x: int
     cuts_y: int
@@ -45,6 +64,10 @@ class VariantConfig:
     status: str = READY      # READY / SKIP
     reason: str = ""
     label: str = "VARIANT_CONFIG (deterministic)"
+    # v6.3.0 / v7.0.0: First-class arbitrary 3D planes & workflow mode (100% backward compatible!)
+    custom_planes: List[ArbitraryPlaneSpec] = field(default_factory=list)
+    workflow_mode: str = "GRID_FALLBACK"   # GRID_FALLBACK | REGIONAL_FREEFORM | SILICONE_MASTER
+    primary_pull_vector: Optional[tuple] = None  # exact 3D unit vector (nx, ny, nz)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -65,6 +88,9 @@ class VariantConfig:
             "status": self.status,
             "reason": self.reason,
             "label": self.label,
+            "workflow_mode": self.workflow_mode,
+            "primary_pull_vector": [round(float(x), 4) for x in self.primary_pull_vector] if self.primary_pull_vector else None,
+            "custom_planes": [p.to_dict() for p in self.custom_planes],
         }
 
 
@@ -156,3 +182,98 @@ def generate_variants(
     )
 
     return [v1, v2, v3]
+
+
+def generate_arbitrary_plane_variants(
+    hint: Optional[model_analyzer.ModelAnalysisHint],
+    acc_report: Any = None,
+    base_props: Any = None,
+    *,
+    model_center: tuple = (0.0, 0.0, 0.0),
+) -> List[VariantConfig]:
+    """v6.3.0 / v7.0.0: Generate first-class arbitrary 3D cut-plane & silicone candidates
+    using exact 3D `best_pull_axis`, PCA axes, and undercut cluster normals (never forcing
+    everything onto X/Y/Z), while preserving the legacy 3 grid variants as fallback!
+    """
+    base_grid = generate_variants(hint, base_props=base_props)
+    if hint is None or hint.status == model_analyzer.FAIL or hint.face_count == 0:
+        return base_grid
+
+    base_margin = float(getattr(base_props, "margin", 10.0)) if base_props is not None else 10.0
+    base_bolt = float(getattr(base_props, "bolt_diameter", 3.0)) if base_props is not None else 3.0
+    ctr = tuple(float(c) for c in model_center)
+
+    # Extract true 3D optimal pull vector + local cluster planes from accessibility analysis
+    pull_vec = None
+    cluster_planes: List[ArbitraryPlaneSpec] = []
+    if acc_report is not None:
+        bp = getattr(acc_report, "best_pull_axis", None)
+        if bp is not None and len(bp) == 3:
+            pull_vec = (float(bp[0]), float(bp[1]), float(bp[2]))
+            cluster_planes.append(ArbitraryPlaneSpec(ctr, pull_vec, "primary_optimal_3d_parting", "GLOBAL"))
+        for idx, cl in enumerate(getattr(acc_report, "clusters", [])[:4], start=1):
+            c_ctr = getattr(cl, "center", ctr)
+            c_nrm = getattr(cl, "suggested_cut_normal", None) or getattr(cl, "normal", None)
+            if c_nrm is not None and len(c_nrm) == 3:
+                cluster_planes.append(
+                    ArbitraryPlaneSpec(
+                        (float(c_ctr[0]), float(c_ctr[1]), float(c_ctr[2])),
+                        (float(c_nrm[0]), float(c_nrm[1]), float(c_nrm[2])),
+                        f"local_undercut_{idx:02d}",
+                        f"cluster_{idx:02d}",
+                    )
+                )
+
+    if not cluster_planes:
+        # Fallback angled 3D parting plane (15° tilted off primary axis)
+        ax = hint.recommended_split_axis
+        if ax == "X":
+            pull_vec = (0.9659, 0.2588, 0.0)
+        elif ax == "Y":
+            pull_vec = (0.2588, 0.9659, 0.0)
+        else:
+            pull_vec = (0.0, 0.2588, 0.9659)
+        cluster_planes.append(ArbitraryPlaneSpec(ctr, pull_vec, "angled_15deg_parting", "GLOBAL"))
+
+    n_est_parts = max(2, min(16, 2 + len(cluster_planes)))
+    v_free = VariantConfig(
+        variant_id="V4_FREEFORM_ARBITRARY",
+        strategy=STRATEGY_FREEFORM,
+        name_en=f"Arbitrary 3D Plane Regional ({len(cluster_planes)} planes)",
+        name_tr=f"Serbest Açılı 3B Bölgesel ({len(cluster_planes)} düzlem)",
+        split_axis=hint.recommended_split_axis,
+        target_parts=n_est_parts,
+        cuts_x=0, cuts_y=0, cuts_z=0,
+        margin_mm=max(10.0, base_margin),
+        sealing_type="TONGUE_GROOVE",
+        bolt_diameter_mm=max(3.0, base_bolt),
+        bolt_preload_n=180.0,
+        use_keys=True,
+        status=READY,
+        label="ARBITRARY_3D_PLANE_CANDIDATE",
+        custom_planes=cluster_planes,
+        workflow_mode="REGIONAL_FREEFORM",
+        primary_pull_vector=pull_vec,
+    )
+
+    v_sil = VariantConfig(
+        variant_id="V5_SILICONE_MOTHER_MOLD",
+        strategy=STRATEGY_SILICONE,
+        name_en="Silicone Liner + Drafted Rigid Mother Mold",
+        name_tr="Silikon İç Kalıp + Draftlı Sert Mother Mold",
+        split_axis=hint.recommended_split_axis,
+        target_parts=2,
+        cuts_x=0, cuts_y=1, cuts_z=0,
+        margin_mm=max(10.0, base_margin),
+        sealing_type="TONGUE_GROOVE",
+        bolt_diameter_mm=max(3.0, base_bolt),
+        bolt_preload_n=180.0,
+        use_keys=True,
+        status=READY,
+        label="SILICONE_MASTER_WORKFLOW",
+        custom_planes=[cluster_planes[0]],
+        workflow_mode="SILICONE_MASTER",
+        primary_pull_vector=pull_vec,
+    )
+
+    return [v_free, v_sil] + base_grid

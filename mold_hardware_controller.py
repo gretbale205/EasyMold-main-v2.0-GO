@@ -329,6 +329,55 @@ def _create_v_groove_cutter(
     return obj
 
 
+def true_seam_plane_coord(
+    first_obj: Any,
+    second_obj: Any,
+    ax_idx: int,
+    band_lo: float,
+    band_hi: float,
+    fallback: float,
+) -> float:
+    """v6.2.0: Compute exact pin-free mating seam coordinate along `ax_idx` by summing
+    coplanar face areas in 0.2 mm bins inside `[band_lo - 0.5, band_hi + 0.5]`.
+    The flat mating seam wall dominates total area (~1500 mm²) over small protruding
+    conical pin tips (~12 mm²), preventing buried V-grooves and floating detached pins!
+    """
+    b_lo = min(band_lo, band_hi) - 0.5
+    b_hi = max(band_lo, band_hi) + 0.5
+    coords: List[float] = []
+    for obj, sign in ((first_obj, 1.0), (second_obj, -1.0)):
+        mesh = getattr(obj, "data", None)
+        if mesh is None or not mesh.polygons:
+            continue
+        mw = obj.matrix_world
+        nmat = mw.to_3x3().inverted_safe().transposed()
+        bins: Dict[int, List[float]] = {}
+        for poly in mesh.polygons:
+            wn = (nmat @ poly.normal).normalized()
+            if wn[ax_idx] * sign <= 0.95:
+                continue
+            wc = mw @ poly.center
+            c = float(wc[ax_idx])
+            if c < b_lo or c > b_hi:
+                continue
+            bi = int(round(c / 0.2))
+            acc = bins.get(bi)
+            if acc is None:
+                bins[bi] = [poly.area, poly.area * c]
+            else:
+                acc[0] += poly.area
+                acc[1] += poly.area * c
+        if bins:
+            best_area, best_wsum = max(bins.values(), key=lambda x: x[0])
+            if best_area >= 4.0:
+                coords.append(best_wsum / best_area)
+    if len(coords) == 2 and abs(coords[0] - coords[1]) <= 1.5:
+        return 0.5 * (coords[0] + coords[1])
+    if len(coords) == 1:
+        return coords[0]
+    return fallback
+
+
 def apply_sealing_and_outer_marks(
     coll: Any,
     *,
@@ -388,7 +437,10 @@ def apply_sealing_and_outer_marks(
                     if (u1 - u0) < 14.0 or (v1 - v0) < 14.0:
                         continue
                     first_p, second_p = (pa, pb) if abs(gap_ab) <= abs(gap_ba) else (pb, pa)
-                    seam_c = (hi_a[ax_i] + lo_b[ax_i]) * 0.5 if first_p == pa else (hi_b[ax_i] + lo_a[ax_i]) * 0.5
+                    c_hi_first = hi_a[ax_i] if first_p == pa else hi_b[ax_i]
+                    c_lo_second = lo_b[ax_i] if first_p == pa else lo_a[ax_i]
+                    fb_c = (c_hi_first + c_lo_second) * 0.5
+                    seam_c = true_seam_plane_coord(first_p, second_p, ax_i, c_lo_second, c_hi_first, fb_c)
                     # Place a crisp 45-deg V-groove sealing channel inset 2.4 mm from outer seam edge (safe from bolts!)
                     inset_s = 2.4
                     p_s = Vector((0.0, 0.0, 0.0)); p_e = Vector((0.0, 0.0, 0.0))
@@ -445,7 +497,11 @@ def apply_sealing_and_outer_marks(
                         v0, v1 = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
                         if (u1 - u0) < 8.0 or (v1 - v0) < 8.0:
                             continue
-                        seam_c = (hi_a[ax_i] + lo_b[ax_i]) * 0.5 if abs(gap_ab) <= abs(gap_ba) else (hi_b[ax_i] + lo_a[ax_i]) * 0.5
+                        first_pm, second_pm = (pa, pb) if abs(gap_ab) <= abs(gap_ba) else (pb, pa)
+                        c_hi_fm = hi_a[ax_i] if first_pm == pa else hi_b[ax_i]
+                        c_lo_sm = lo_b[ax_i] if first_pm == pa else lo_a[ax_i]
+                        fb_cm = (c_hi_fm + c_lo_sm) * 0.5
+                        seam_c = true_seam_plane_coord(first_pm, second_pm, ax_i, c_lo_sm, c_hi_fm, fb_cm)
                         # Find an exterior face (on g_lo or g_hi) shared by both pa and pb along u_i or v_i
                         ext_face = None
                         for chk_ax, c_lo, c_hi in ((u_i, u0, u1), (v_i, v0, v1)):

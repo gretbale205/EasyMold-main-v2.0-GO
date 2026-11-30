@@ -640,9 +640,11 @@ def get_group_pieces(coll: Any) -> List[Any]:
 
 def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
     """Batch-apply all EM_* BOOLEAN modifiers (1 batched DIFFERENCE + 1 batched UNION per piece)
-    so moving/exploding never loses pins/holes AND Blender 5.3 never hits OOM on sequential cutters (FAZ 1.2).
+    so moving/exploding never loses pins/holes AND Blender 5.3 never hits TBB depsgraph UAF (0xc0000005, v4.5.0).
     """
+    import gc
     baked_count = 0
+    stale_meshes: List[Any] = []
     for p_obj in pieces:
         mods = [
             m for m in list(p_obj.modifiers)
@@ -732,6 +734,7 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                                 mod.operation = op_name
                                 mod.object = cutter_obj
                                 mod.solver = slv
+                                bpy.context.view_layer.update()
                                 dg = bpy.context.evaluated_depsgraph_get()
                                 eval_obj = p_obj.evaluated_get(dg)
                                 new_m = bpy.data.meshes.new_from_object(eval_obj)
@@ -770,8 +773,9 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                                 old_m = p_obj.data
                                 p_obj.data = new_m
                                 new_m.name = old_m.name
-                                if old_m.users == 0:
-                                    bpy.data.meshes.remove(old_m)
+                                # v4.5.0 Crash Fix: Defer mesh removal until after view_layer.update()
+                                # so Blender 5.3 TBB depsgraph never dereferences a freed mesh pointer!
+                                stale_meshes.append(old_m)
                                 return True
                         finally:
                             if jitter_vec is not None:
@@ -798,6 +802,17 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
 
         p_obj["easymold_baked_hardware"] = True
         p_obj["easymold_base_vert_count"] = len(p_obj.data.vertices)
+        if len(p_obj.data.polygons) > 80000:
+            gc.collect()
+
+    # v4.5.0 Crash Fix: Flush depsgraph once, then safely free all deferred meshes!
+    bpy.context.view_layer.update()
+    for sm in stale_meshes:
+        try:
+            if sm is not None and sm.name in bpy.data.meshes and sm.users == 0:
+                bpy.data.meshes.remove(sm)
+        except Exception:
+            pass
     return baked_count
 
 
@@ -1117,28 +1132,42 @@ def auto_generate_mold(
         # Step 2/5: Accessibility-Guided Candidate Selection + Mold Body Generation (v3.8.0)
         # ------------------------------------------------------------------
         _step(2, "Adım 2/5: Gerçek erişilebilirlik analizi ve kalıp gövdesi oluşturuluyor...")
-        from . import geometric_accessibility_engine as gae
+        from . import geometric_accessibility_engine as gae, topology_anatomy_analyzer as taa
         hint = model_analyzer.analyze_model(work_source)
         acc_rep = gae.analyze_directional_accessibility(work_source, pca_axes=hint.principal_axes, n_fibonacci=24, max_samples=500)
+        dom_rep = taa.analyze_domain_and_topology(work_source)
         variants = [v for v in variant_generator.generate_variants(hint) if v.status != variant_generator.SKIP]
         if not variants:
             raise RuntimeError("Uygun kalıp varyantı üretilemedi")
-        # v3.8.0: NEVER blindly pick first variant! Rank by accessibility & recommended_min_parts!
+        # v3.8.0 + v6.3.0: Rank by accessibility, preserve true 3D `best_pull_axis`, and honor physiognomy protection!
         def _var_rank_key(v):
             ax = v.split_axis if v.split_axis in ("X", "Y", "Z") else acc_rep.best_cardinal_axis
             ax_lock = float(acc_rep.cardinal_locked_ratios.get(ax, 1.0))
             meets_parts = 0 if int(v.target_parts) >= int(acc_rep.recommended_min_parts) else 1
             return (meets_parts, round(ax_lock, 4), abs(int(v.target_parts) - int(acc_rep.recommended_min_parts)))
         chosen_cfg = min(variants, key=_var_rank_key)
-        chosen_cfg.split_axis = acc_rep.best_cardinal_axis
+        bp_vec = getattr(acc_rep, "best_pull_axis", None)
+        if bp_vec is not None and len(bp_vec) == 3:
+            chosen_cfg.primary_pull_vector = (float(bp_vec[0]), float(bp_vec[1]), float(bp_vec[2]))
+
+        # Choose parting axis without blindly overwriting accessibility with sem.recommended_split_axis!
+        if dom_rep.protect_front_physiognomy and dom_rep.recommended_parting_axis in ("X", "Y", "Z"):
+            chosen_cfg.split_axis = dom_rep.recommended_parting_axis
+        elif acc_rep.best_cardinal_axis in ("X", "Y", "Z"):
+            sem_ax = sem.recommended_split_axis if sem.recommended_split_axis in ("X", "Y", "Z") else acc_rep.best_cardinal_axis
+            acc_lock = float(acc_rep.cardinal_locked_ratios.get(acc_rep.best_cardinal_axis, 1.0))
+            sem_lock = float(acc_rep.cardinal_locked_ratios.get(sem_ax, 1.0))
+            # Prefer accessibility optimum unless semantic axis is explicitly overridden or within 2% tie
+            chosen_cfg.split_axis = sem_ax if (sem_lock <= acc_lock + 0.02) else acc_rep.best_cardinal_axis
+        else:
+            chosen_cfg.split_axis = sem.recommended_split_axis
+
         decision_log.append(
             f"Erişilebilirlik destekli strateji seçildi: {chosen_cfg.variant_id} "
-            f"(eksen={chosen_cfg.split_axis}, kilit=%{acc_rep.best_locked_ratio * 100:.1f}, "
-            f"küme={len(acc_rep.clusters)}, önerilen min parça={acc_rep.recommended_min_parts})."
+            f"(eksen={chosen_cfg.split_axis}, 3B_vektör={chosen_cfg.primary_pull_vector}, "
+            f"kilit=%{acc_rep.best_locked_ratio * 100:.1f}, küme={len(acc_rep.clusters)}, "
+            f"alan={dom_rep.domain}, önerilen min parça={acc_rep.recommended_min_parts})."
         )
-
-        # Honor semantic recommendation if higher
-        chosen_cfg.split_axis = sem.recommended_split_axis
         if props is not None:
             props.mold_type = 'DIRECT'
             props.clamp_method = 'SCREW'
@@ -1616,6 +1645,16 @@ def auto_generate_mold(
                 bpy.data.meshes.remove(t_mesh)
             temp_weld_obj = None
 
+        # v4.4.0: Separate any disconnected floating islands created by carving complex cavities / baking hardware!
+        try:
+            from . import symmetric_cut_engine as sce
+            sep_res = sce.separate_loose_islands(coll, min_island_vol_mm3=50.0)
+            if sep_res.get("separated_objects", 0) > 0:
+                mold_piece_names = [p.name for p in get_group_pieces(coll) if not p.name.startswith("EM_AutoMold_Core_")]
+                decision_log.append(sep_res.get("summary_tr", ""))
+        except Exception:
+            pass
+
         total_pieces = len(mold_piece_names) + len(core_piece_names)
         if any(w.startswith("INVALID_MOLD_PIECES:") for w in warnings):
             status = FAIL
@@ -1723,18 +1762,21 @@ def optimize_minimum_demoldable_mold(
     def _eval_state(coll_obj: Any):
         qa_rep = mqa.run_independent_mold_qa(source, coll_obj, props)
         fails = [c.check_id for c in qa_rep.checks if c.status == mqa.FAIL]
+        locked_info: List[Tuple[str, Optional[Vector], Optional[Vector]]] = []
+        blocked_cnt = 0
         try:
             drep = demolding_engine.run_demold_simulation(source, props, result_coll=coll_obj)
-            locked_names = [
-                getattr(pr, "piece_name", "")
-                for pr in getattr(drep, "per_piece", [])
-                if getattr(pr, "status", PASS) == FAIL or getattr(pr, "blocking_count", 0) > 0
-            ]
-            blocked_cnt = sum(1 for pr in getattr(drep, "per_piece", []) if getattr(pr, "status", PASS) == FAIL)
+            for pr in getattr(drep, "pieces", []):
+                if getattr(pr, "status", PASS) == FAIL:
+                    blocked_cnt += 1
+                    locked_info.append((
+                        getattr(pr, "piece_name", ""),
+                        getattr(pr, "collision_point", None),
+                        getattr(pr, "pull_direction", None),
+                    ))
         except Exception:
-            locked_names = []
-            blocked_cnt = 0
-        return qa_rep, fails, blocked_cnt, locked_names
+            pass
+        return qa_rep, fails, blocked_cnt, locked_info
 
     attempts: List[Dict[str, Any]] = []
 
@@ -1765,19 +1807,24 @@ def optimize_minimum_demoldable_mold(
 
     cur_qa, cur_fails, cur_blk, cur_locked = qa2, fails2, blk2, locked2
 
-    # Step 2: If 2-piece failed demold/QA, try 4-piece ladder step (skip redundant full rebuild on ultra-high-poly > 500k faces
-    # and go directly to fast targeted local cuts on the already-carved 2-piece mold!)
+    # Step 2: If 2-piece failed demold/QA, try 4-piece ladder step (cleanly deleting losing collection to prevent .001 duplicates!)
     if len(source.data.polygons) <= 500000:
+        old_coll_name = coll.name
         gen4 = auto_generate_mold(source, context=ctx, target_parts=4, bake_hardware=bake_hardware)
         coll4 = bpy.data.collections.get(gen4.collection_name) if gen4.collection_name else None
         if coll4 is not None:
             qa4, fails4, blk4, locked4 = _eval_state(coll4)
             attempts.append({"stage": "4_pieces", "pieces": len(get_group_pieces(coll4)), "fails": fails4, "blocked": blk4, "production_ready": qa4.production_ready})
             if (len(fails4), blk4) < (len(cur_fails), cur_blk) or (qa4.production_ready and not cur_qa.production_ready):
+                old_c = bpy.data.collections.get(old_coll_name)
+                if old_c is not None and old_c != coll4:
+                    utils.delete_collection(old_c)
                 coll = coll4
                 cur_qa, cur_fails, cur_blk, cur_locked = qa4, fails4, blk4, locked4
             else:
-                # 4-piece did NOT strictly improve -> revert back to 2-piece!
+                # 4-piece did NOT strictly improve -> delete coll4 and revert cleanly to 2-piece!
+                if coll4.name != old_coll_name:
+                    utils.delete_collection(coll4)
                 gen2b = auto_generate_mold(source, context=ctx, target_parts=2, bake_hardware=bake_hardware)
                 coll = bpy.data.collections.get(gen2b.collection_name)
                 cur_qa, cur_fails, cur_blk, cur_locked = _eval_state(coll)
@@ -1797,22 +1844,28 @@ def optimize_minimum_demoldable_mold(
             "summary_tr": f"Optimizasyon tamamlandı: {len(get_group_pieces(coll))} parça ile PRODUCTION_READY sağlandı.",
         }
 
-    # Step 3: Targeted LOCAL cuts ONLY on locked pieces with strict benefit verification & auto-rollback!
+    # Step 3: Targeted LOCAL cuts AT THE EXACT COLLISION POINT of locked pieces with benefit verification & auto-rollback!
     kept_local = 0
     reverted_local = 0
-    tried_axes = [Vector((0, 0, 1)), Vector((0, 1, 0)), Vector((1, 0, 0))]
     for step_i in range(max(0, int(max_local_cuts))):
         if cur_qa.production_ready:
             break
         pcs = get_group_pieces(coll)
         if not pcs:
             break
-        # Pick locked piece (or largest piece if locked name list empty)
+        # Pick locked piece + exact collision point from demolding_engine!
         target_p = None
+        cut_origin = None
+        pull_hint = None
         if cur_locked:
-            for p in pcs:
-                if p.name in cur_locked:
-                    target_p = p
+            for lname, cpt, pdir in cur_locked:
+                for p in pcs:
+                    if p.name == lname:
+                        target_p = p
+                        cut_origin = cpt
+                        pull_hint = pdir
+                        break
+                if target_p is not None:
                     break
         if target_p is None:
             target_p = max(pcs, key=lambda o: utils.mesh_volume(o.data))
@@ -1820,15 +1873,30 @@ def optimize_minimum_demoldable_mold(
         plo, phi = _aabb_world(target_p)
         psz = phi - plo
         p_center = (plo + phi) * 0.5
-        # Pick axis aligned with longest dimension first, cycling through axes
+        # Clamp collision point safely inside piece interior (at least 4 mm from piece edges) so we never create thin slivers!
+        if cut_origin is not None:
+            orig_pt = Vector((
+                max(plo.x + 4.0, min(phi.x - 4.0, cut_origin.x)),
+                max(plo.y + 4.0, min(phi.y - 4.0, cut_origin.y)),
+                max(plo.z + 4.0, min(phi.z - 4.0, cut_origin.z)),
+            ))
+        else:
+            orig_pt = p_center
+
+        # Pick cut axis: prefer axis perpendicular to blocked pull direction, cycling through longest axes
         axis_order = sorted(range(3), key=lambda k: psz[k], reverse=True)
-        ax_idx = axis_order[step_i % 3]
+        if pull_hint is not None and pull_hint.length > 1e-4:
+            p_dom = max(range(3), key=lambda k: abs(pull_hint[k]))
+            perp_axes = [k for k in axis_order if k != p_dom] + [p_dom]
+            ax_idx = perp_axes[step_i % 3]
+        else:
+            ax_idx = axis_order[step_i % 3]
         nvec = Vector((1.0 if ax_idx == 0 else 0.0, 1.0 if ax_idx == 1 else 0.0, 1.0 if ax_idx == 2 else 0.0))
 
         target_name = target_p.name
         pre_ver = int(coll.get("easymold_version", 1))
         cres = sce.apply_plane_specs_to_mold(
-            [ple.CutPlaneSpec(origin=p_center, normal=nvec, label=f"LocalOpt_{step_i + 1}")],
+            [ple.CutPlaneSpec(origin=orig_pt, normal=nvec, label=f"LocalOpt_{step_i + 1}")],
             context=ctx,
             source=source,
             sync_hardware=True,
@@ -1874,4 +1942,88 @@ def optimize_minimum_demoldable_mold(
             f"(Üretime Hazır={cur_qa.production_ready}, tutulan lokal kesim={kept_local}, "
             f"geri alınan faydasız kesim={reverted_local}, kalan FAIL={len(defects)})."
         ),
+    }
+
+
+def smart_auto_mold_decision(
+    source: Any,
+    context: Any = None,
+    props: Any = None,
+    *,
+    prefer_regional_on_organic: bool = True,
+    max_candidates: int = 3,
+) -> Dict[str, Any]:
+    """v6.3.0 / v7.0.0 Primary Autonomous Decision Router.
+
+    Routes models intelligently instead of forcing every shape through a cardinal grid:
+      1. Runs `topology_anatomy_analyzer` + `anatomical_region_visualizer`.
+      2. If organic / anatomical or `hard_zone_pct >= 8%` (and `prefer_regional_on_organic`),
+         runs `adaptive_region_selector.generate_best_regional_candidate()` FIRST to evaluate
+         diverse regional/free-form strategies under strict RAM/time budgets.
+      3. If no rigid regional candidate passes QA on high-undercut organic sculpts, keeps
+         honest `production_ready=False` and surfaces the Silicone + Mother Mold alternative.
+      4. For simple prismatic/CAD models (`hard_zone_pct < 8%`), uses fast cardinal/grid
+         `auto_generate_mold()` as the primary fast path (and keeps it as fallback!).
+    """
+    from . import (
+        adaptive_region_selector as ars,
+        anatomical_region_visualizer as arv,
+        mold_qa_validator,
+        topology_anatomy_analyzer as taa,
+    )
+
+    ctx = context if context is not None else bpy.context
+    if props is None and hasattr(ctx, "scene"):
+        props = getattr(ctx.scene, "easymold_props", None)
+
+    dom = taa.analyze_domain_and_topology(source)
+    decomp = arv.decompose_geometric_regions(source)
+    is_complex_organic = (
+        dom.domain in (taa.DOMAIN_ANATOMY, taa.DOMAIN_HYBRID)
+        or dom.hard_zone_pct >= 8.0
+        or dom.hard_zone_count >= 1
+    )
+
+    if prefer_regional_on_organic and is_complex_organic:
+        ars_res = ars.generate_best_regional_candidate(
+            source, props, context=ctx, max_candidates=max_candidates, keep_failed_best=True
+        )
+        ars_res["route"] = "ADAPTIVE_REGIONAL_PRIMARY"
+        ars_res["domain"] = dom.to_dict()
+        ars_res["decomposition"] = decomp
+        return ars_res
+
+    # Simple CAD/prismatic part -> fast cardinal grid path (Basit / Hızlı)
+    ares = auto_generate_mold(source, context=ctx, bake_hardware=True)
+    coll = resolve_mold_group(context=ctx, source=source)
+    qa = mold_qa_validator.run_independent_mold_qa(source, coll, props) if coll is not None else None
+    ready = bool(qa and qa.production_ready)
+    if coll is not None:
+        coll["easymold_production_ready"] = ready
+    return {
+        "ok": ares.status != FAIL,
+        "production_ready": ready,
+        "route": "GRID_FAST_FALLBACK",
+        "collection": coll,
+        "result": {
+            "ok": ares.status != FAIL,
+            "production_ready": ready,
+            "piece_count": len(get_group_pieces(coll)) if coll is not None else 0,
+            "qa_report": qa.to_dict() if qa is not None else {},
+            "summary_tr": ares.summary_tr,
+        },
+        "candidates": [
+            {
+                "strategy_id": "GRID_FAST_FALLBACK",
+                "title_tr": "Basit / Hızlı Kardinal Kalıp",
+                "ok": ares.status != FAIL,
+                "production_ready": ready,
+                "piece_count": len(get_group_pieces(coll)) if coll is not None else 0,
+            }
+        ],
+        "alternatives": [],
+        "domain": dom.to_dict(),
+        "decomposition": decomp,
+        "stopped_reason": "",
+        "warning": "" if ready else "Kardinal kalıp bağımsız QA'dan geçemedi; serbest açılı bölgesel kalıp deneyin.",
     }

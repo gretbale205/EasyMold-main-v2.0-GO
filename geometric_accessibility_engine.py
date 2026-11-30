@@ -24,6 +24,8 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+from . import mesh_proxy_engine
+
 
 @dataclass
 class UndercutCluster:
@@ -35,6 +37,8 @@ class UndercutCluster:
     fraction_of_model: float
     recommended_action: str  # LOCAL_SPLIT | ANGLED_CUT | SLIDING_CORE
     avg_normal: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+    pca_primary_axis: Tuple[float, float, float] = (1.0, 0.0, 0.0)
+    pca_normal_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -43,9 +47,11 @@ class UndercutCluster:
             "bbox_min": [round(x, 2) for x in self.bbox_min],
             "bbox_max": [round(x, 2) for x in self.bbox_max],
             "sample_count": int(self.sample_count),
-            "fraction_of_model": round(float(self.fraction_of_model), 4),
+            "fraction_of_model": round(self.fraction_of_model, 4),
             "recommended_action": self.recommended_action,
-            "avg_normal": [round(x, 3) for x in self.avg_normal],
+            "avg_normal": [round(x, 4) for x in self.avg_normal],
+            "pca_primary_axis": [round(x, 4) for x in self.pca_primary_axis],
+            "pca_normal_axis": [round(x, 4) for x in self.pca_normal_axis],
         }
 
 
@@ -168,6 +174,30 @@ def _cluster_locked_points(
         ctr = sum(m_pts, Vector((0.0, 0.0, 0.0))) / float(len(m_pts))
         avg_n = sum(m_nrms, Vector((0.0, 0.0, 0.0)))
         avg_n = avg_n.normalized() if avg_n.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+
+        # v4.6.5: Per-cluster local PCA via SVD (primary elongation axis + minor plane normal)
+        pca_primary = (1.0, 0.0, 0.0)
+        pca_minor = (avg_n.x, avg_n.y, avg_n.z)
+        if len(m_pts) >= 4:
+            arr = np.array([(p.x, p.y, p.z) for p in m_pts], dtype=np.float64)
+            centered = arr - arr.mean(axis=0, keepdims=True)
+            try:
+                _u, _s, vt = np.linalg.svd(centered, full_matrices=False)
+                p0 = vt[0]
+                p2 = vt[-1]
+                n0 = float(np.linalg.norm(p0))
+                n2 = float(np.linalg.norm(p2))
+                if n0 > 1e-8:
+                    p0 = p0 / n0
+                    pca_primary = (float(p0[0]), float(p0[1]), float(p0[2]))
+                if n2 > 1e-8:
+                    p2 = p2 / n2
+                    if float(np.dot(p2, (avg_n.x, avg_n.y, avg_n.z))) < 0.0:
+                        p2 = -p2
+                    pca_minor = (float(p2[0]), float(p2[1]), float(p2[2]))
+            except Exception:
+                pass
+
         frac = float(len(members)) / float(max(total_samples, 1))
         action = "SLIDING_CORE" if frac <= 0.12 else ("ANGLED_CUT" if frac <= 0.28 else "LOCAL_SPLIT")
         clusters.append(UndercutCluster(
@@ -179,6 +209,8 @@ def _cluster_locked_points(
             fraction_of_model=frac,
             recommended_action=action,
             avg_normal=(avg_n.x, avg_n.y, avg_n.z),
+            pca_primary_axis=pca_primary,
+            pca_normal_axis=pca_minor,
         ))
         c_seq += 1
 
@@ -209,32 +241,32 @@ def analyze_directional_accessibility(
             summary_tr="Geçersiz veya boş mesh.",
         )
 
-    mesh = obj.data
-    n_f = len(mesh.polygons)
-    m = np.array(obj.matrix_world, dtype=np.float64)
-    rot, trans = m[:3, :3], m[:3, 3]
+    # v4.6.5: Dual-tier proxy for >120k-face STLs (5-10x faster, shared cached BVH below threshold)
+    proxy = mesh_proxy_engine.get_analysis_proxy(obj)
+    if proxy is None or proxy.bvh is None or len(proxy.tri_centers) == 0:
+        return AccessibilityReport(
+            model_name=obj.name,
+            directions_tested=0,
+            samples_tested=0,
+            best_pull_axis=(0.0, 0.0, 1.0),
+            best_cardinal_axis="Z",
+            best_locked_ratio=1.0,
+            best_occlusion_only_ratio=0.0,
+            cardinal_locked_ratios={"X": 1.0, "Y": 1.0, "Z": 1.0},
+            recommended_min_parts=2,
+            summary_tr="Geçersiz veya boş analiz proxy'si.",
+        )
 
-    f_c = np.empty(n_f * 3, dtype=np.float64)
-    f_n = np.empty(n_f * 3, dtype=np.float64)
-    mesh.polygons.foreach_get("center", f_c)
-    mesh.polygons.foreach_get("normal", f_n)
-    w_centers = f_c.reshape(-1, 3) @ rot.T + trans
-    w_normals = compute_world_normals_exact(f_n.reshape(-1, 3), obj.matrix_world)
+    w_centers = proxy.tri_centers
+    w_normals = proxy.tri_normals
+    n_f = len(w_centers)
+    bvh = proxy.bvh
 
     # Deterministic strided sampling (preserves uniform coverage across any mesh size)
     step = max(1, n_f // max(100, int(max_samples)))
     s_centers = [Vector((float(c[0]), float(c[1]), float(c[2]))) for c in w_centers[::step]]
     s_normals = [Vector((float(n[0]), float(n[1]), float(n[2]))) for n in w_normals[::step]]
     n_s = len(s_centers)
-
-    # Build world-space BVHTree once for fast O(log N) ray-occlusion tests
-    bm = bmesh.new()
-    try:
-        bm.from_mesh(mesh)
-        bm.transform(obj.matrix_world)
-        bvh = BVHTree.FromBMesh(bm)
-    finally:
-        bm.free()
 
     bmin = w_centers.min(axis=0)
     bmax = w_centers.max(axis=0)
@@ -323,3 +355,66 @@ def analyze_directional_accessibility(
         has_curved_internal_lock=has_curved_lock,
         summary_tr=summary,
     )
+
+
+def analyze_easy_hard_zones(
+    obj: Any,
+    *,
+    n_fibonacci: int = 24,
+    max_samples: int = 600,
+) -> Dict[str, Any]:
+    """v4.5.0 Zonal Demold Segmentation:
+    Separates the model into:
+      - EASY DEMOLD ZONE (large intact mold blocks, minimal parting lines)
+      - HARD / LOCKED ZONES (spatial UndercutCluster bounding boxes needing targeted local cuts)
+    Returns exact zonal cut planes ONLY for the hard zones so easy regions stay large and strong!
+    """
+    acc = analyze_directional_accessibility(obj, n_fibonacci=n_fibonacci, max_samples=max_samples)
+    easy_pct = round(max(0.0, (1.0 - acc.best_locked_ratio) * 100.0), 1)
+    hard_pct = round(min(100.0, acc.best_locked_ratio * 100.0), 1)
+    pull_v = Vector(acc.best_pull_axis).normalized()
+
+    hard_zones: List[Dict[str, Any]] = []
+    for cl in acc.clusters:
+        lo = Vector(cl.bbox_min)
+        hi = Vector(cl.bbox_max)
+        sz = hi - lo
+        # Local cut plane perpendicular to cluster's dominant undercut normal (or perpendicular to pull axis)
+        n_cl = Vector(cl.avg_normal)
+        if n_cl.length < 1e-4 or abs(n_cl.dot(pull_v)) > 0.92:
+            dom = max(range(3), key=lambda k: sz[k])
+            n_cl = Vector((1.0 if dom == 0 else 0.0, 1.0 if dom == 1 else 0.0, 1.0 if dom == 2 else 0.0))
+        else:
+            n_cl = n_cl.normalized()
+        hard_zones.append({
+            "zone_id": cl.cluster_id,
+            "center": [round(x, 2) for x in cl.center],
+            "bbox_min": [round(x, 2) for x in cl.bbox_min],
+            "bbox_max": [round(x, 2) for x in cl.bbox_max],
+            "size_mm": [round(sz.x, 1), round(sz.y, 1), round(sz.z, 1)],
+            "fraction_pct": round(cl.fraction_of_model * 100.0, 1),
+            "recommended_action": cl.recommended_action,
+            "cut_normal": [round(n_cl.x, 4), round(n_cl.y, 4), round(n_cl.z, 4)],
+            "pca_primary_axis": [round(x, 4) for x in cl.pca_primary_axis],
+            "pca_normal_axis": [round(x, 4) for x in cl.pca_normal_axis],
+        })
+
+    if not hard_zones:
+        summary_tr = f"Bölge Analizi: Kolay çıkan bölge=%{easy_pct} (tüm model büyük blok halinde çıkabilir, lokal kesim gerekmez)."
+    else:
+        summary_tr = (
+            f"Bölge Analizi: Kolay çıkan bölge=%{easy_pct} (büyük blok korunur) | "
+            f"Kilitli zor bölge=%{hard_pct} ({len(hard_zones)} lokal kesim bölgesi tespit edildi)."
+        )
+    return {
+        "ok": True,
+        "model_name": acc.model_name,
+        "best_pull_axis": list(acc.best_pull_axis),
+        "best_cardinal_axis": acc.best_cardinal_axis,
+        "easy_zone_pct": easy_pct,
+        "hard_zone_pct": hard_pct,
+        "hard_zone_count": len(hard_zones),
+        "hard_zones": hard_zones,
+        "recommended_min_parts": acc.recommended_min_parts,
+        "summary_tr": summary_tr,
+    }

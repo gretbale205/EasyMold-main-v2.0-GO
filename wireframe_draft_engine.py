@@ -80,7 +80,9 @@ def create_mold_draft_wireframe(source: Any, context: Any = None) -> Dict[str, A
     nz = max(1, min(12, int(getattr(props, "draft_parts_z", 1)))) if props is not None else 1
 
     sem = ata.analyze_model_semantic(source)
-    draft_rep = draft_heatmap_engine.analyze_draft_and_silhouette(source, pull_axis="Z", paint=True)
+    from . import topology_anatomy_analyzer as taa, memory_manager as mm
+    dom = taa.analyze_domain_and_topology(source)
+    draft_rep = draft_heatmap_engine.analyze_draft_and_silhouette(source, pull_axis=dom.recommended_parting_axis, paint=True)
 
     coll_name = f"{DRAFT_PREFIX}{source.name}"
     old = bpy.data.collections.get(coll_name)
@@ -89,8 +91,12 @@ def create_mold_draft_wireframe(source: Any, context: Any = None) -> Dict[str, A
     coll = bpy.data.collections.new(coll_name)
     bpy.context.scene.collection.children.link(coll)
     coll["easymold_draft_source"] = source.name
-    coll["easymold_draft_split_axis"] = sem.recommended_split_axis
+    # v6.2.0: Protect front physiognomy on bilateral anatomical models instead of slicing down the face!
+    coll["easymold_draft_split_axis"] = dom.recommended_parting_axis if dom.protect_front_physiognomy else sem.recommended_split_axis
+    coll["easymold_draft_domain"] = dom.domain
+    coll["easymold_draft_workflow"] = dom.recommended_workflow
     coll["easymold_draft_rec_parts"] = int(sem.mold_part_recommendation)
+    mm.enforce_memory_budget()
     coll["easymold_draft_wpc"] = wpc
     coll["easymold_draft_nx"] = nx
     coll["easymold_draft_ny"] = ny
@@ -108,8 +114,9 @@ def create_mold_draft_wireframe(source: Any, context: Any = None) -> Dict[str, A
     box_obj.hide_render = True
     coll.objects.link(box_obj)
 
-    # 2. Split / Grid planes wireframe (supports CUSTOM_XYZ e.g. 9x8x3, 9-piece, 4-piece, or primary split!)
-    ax = sem.recommended_split_axis if sem.recommended_split_axis in ("X", "Y", "Z") else "X"
+    # 2. Split / Grid planes wireframe (v6.2.0: honors physiognomy-protected split axis!)
+    ax = str(coll.get("easymold_draft_split_axis", sem.recommended_split_axis))
+    ax = ax if ax in ("X", "Y", "Z") else "Y"
     ax_vec = {'X': Vector((1, 0, 0)), 'Y': Vector((0, 1, 0)), 'Z': Vector((0, 0, 1))}[ax]
     plane_span = max(size) * 1.1
     grid_planes_created = 0

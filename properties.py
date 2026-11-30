@@ -514,7 +514,7 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
             ('PLASTER_CONCRETE', "Alçı / Beton / Taş Tozu", "Geniş dolum kanallı ağır harç dökümü"),
             ('WAX_SOAP', "Mum / Sabun", "Düşük basınçlı mum ve sabun dökümü"),
         ],
-        default='SILICONE_TIN',
+        default='RESIN_EPOXY',
     )
     wizard_printer_profile: bpy.props.EnumProperty(
         name="3D Yazıcı",
@@ -684,7 +684,7 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         name="Sealing Layer",
         description="Leak-prevention seal along the split seam around the cavity",
         items=_enum_cb('sealing_type'),
-        default=0,
+        default=2,
     )
     sealing_width: bpy.props.FloatProperty(
         name="Sealing Width",
@@ -960,7 +960,7 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
             ('LETTER_NUM', "Harf + Sayı (A1, A2, B1...)", "Her parçanın dış yüzüne harf-sayı kodu kazı"),
             ('BOTH', "Çizgi + Kod (Önerilen)", "Hem birleşim çizgisi hem harf-sayı kodu ekle"),
         ],
-        default='BOTH',
+        default='ALIGN_LINE',
     )
     outer_mark_depth_mm: bpy.props.FloatProperty(
         name="İşaret Derinliği (mm)",
@@ -981,7 +981,7 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
     merge_sliver_pct: bpy.props.FloatProperty(
         name="Küçük Parça Birleştirme (%)",
         description="Toplam kalıp hacminin bu yüzdesinden küçük kırıntı parçaları en büyük komşusuyla birleştirir (0 = kapalı)",
-        default=2.0, min=0.0, max=15.0,
+        default=0.0, min=0.0, max=15.0,
     )
     max_mold_parts: bpy.props.IntProperty(
         name="Maks. Parça Hedefi",

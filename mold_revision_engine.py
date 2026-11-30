@@ -264,6 +264,18 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
     bdir = os.path.join(tempfile.gettempdir(), "easymold_backups")
     bmeta = backup_manager.create_backup(ctx.scene, bdir, label="pre_mold_repair")
 
+    # v4.4.0: Prune orphan EM_Version_* collections belonging to deleted molds (stops 262MB .blend bloat!)
+    active_uuids = {str(c.get(amo.GROUP_UUID_PROP, "")) for c in bpy.data.collections if c.name.startswith("EM_AutoMold_")}
+    for vc in list(bpy.data.collections):
+        if vc.name.startswith(VERSION_COLL_PREFIX):
+            p_uid = str(vc.get("easymold_version_parent_uuid", ""))
+            if p_uid and p_uid not in active_uuids:
+                utils.delete_collection(vc)
+
+    # v4.4.0: Separate any disconnected multi-island mold pieces (fixes v4.blend 4-13 island clumps!)
+    sep_info = symmetric_cut_engine.separate_loose_islands(coll, min_island_vol_mm3=50.0)
+    pieces = amo.get_group_pieces(coll)
+
     repaired_pieces = []
     still_broken = []
     for p in pieces:
@@ -370,6 +382,7 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
 
     # Detect ALL true touching mating piece pairs (no [:12] cap! Handles 36/54+ piece molds!)
     mating_pairs = []
+    from . import mold_hardware_controller as mhc
     split_axes_present = set()
     for i in range(len(aabbs)):
         pa, lo_a, hi_a = aabbs[i]
@@ -388,12 +401,14 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                 ov_v_lo, ov_v_hi = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
                 if (ov_u_hi - ov_u_lo) >= 10.0 and (ov_v_hi - ov_v_lo) >= 10.0:
                     if is_ab and (not is_ba or abs(gap_ab) <= abs(gap_ba)):
-                        seam_coord = (hi_a[ax_i] + lo_b[ax_i]) * 0.5
+                        fb_c = (hi_a[ax_i] + lo_b[ax_i]) * 0.5
                         first_p, second_p = pa, pb
+                        seam_coord = mhc.true_seam_plane_coord(first_p, second_p, ax_i, lo_b[ax_i], hi_a[ax_i], fb_c)
                         pa_t, pb_t = (hi_a[ax_i] - lo_a[ax_i]), (hi_b[ax_i] - lo_b[ax_i])
                     else:
-                        seam_coord = (hi_b[ax_i] + lo_a[ax_i]) * 0.5
+                        fb_c = (hi_b[ax_i] + lo_a[ax_i]) * 0.5
                         first_p, second_p = pb, pa
+                        seam_coord = mhc.true_seam_plane_coord(first_p, second_p, ax_i, lo_a[ax_i], hi_b[ax_i], fb_c)
                         pa_t, pb_t = (hi_b[ax_i] - lo_b[ax_i]), (hi_a[ax_i] - lo_a[ax_i])
                     mating_pairs.append(
                         (first_p, second_p, ax_i, u_i, v_i, seam_coord, ov_u_lo, ov_u_hi, ov_v_lo, ov_v_hi, pa_t, pb_t)
@@ -609,8 +624,14 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
     if touched_for_bake:
         amo._bake_hardware_into_pieces(list(touched_for_bake))
 
+    # v6.2.0: Separate any multi-island clumps left after repair & enforce memory budget
+    from . import memory_manager as mm
+    isl_res = symmetric_cut_engine.separate_loose_islands(coll, min_island_vol_mm3=15.0)
+    mm.enforce_memory_budget()
+
     coll["easymold_version"] = ver + 1
-    hw_msg = f"+{added_pins} eksik {pin_shape} pim, +{added_bolts} eksik cıvata eklendi."
+    isl_msg = f", {isl_res.get('new_pieces_created', 0)} ayrık ada ayrıldı" if isl_res.get("separated_objects", 0) > 0 else ""
+    hw_msg = f"+{added_pins} eksik {pin_shape} pim, +{added_bolts} eksik cıvata eklendi{isl_msg}."
     if still_broken:
         return {
             "ok": False,
@@ -742,21 +763,141 @@ def auto_revise_mold(context: Any = None, *, source: Any = None, confirm: bool =
     prev_ver = save_mold_version(coll, label="pre_auto_revision")
     applied_actions: List[str] = []
 
+    # v6.2.0: Oracle-Guided Targeted Local Lock Cutting (bounded by ExecutionGuard — zero hangs/OOM!)
+    from . import exact_swept_oracle as eso, memory_manager as mm, regional_freeform_mold_engine as rfme
+
+    def _solve_best_pull(piece_obj: Any, source_obj: Any):
+        best_d = Vector((0.0, 1.0, 0.0))
+        best_er = None
+        # Check stored pull dir first for speed
+        pd = piece_obj.get("easymold_pull_dir")
+        cands: List[Vector] = []
+        if pd and len(pd) == 3 and Vector(pd).length > 1e-4:
+            cands.append(Vector((float(pd[0]), float(pd[1]), float(pd[2]))).normalized())
+        cands.extend(rfme._PULL_DIRS_26)
+        for cand_d in cands:
+            cr = eso.check_exact_continuous_extraction(piece_obj, source_obj, cand_d, grid_step_mm=0.75, max_grid_dim=72)
+            if cr.is_clear:
+                return cand_d, cr
+            if best_er is None or cr.blocked_volume_est_mm3 < best_er.blocked_volume_est_mm3:
+                best_er = cr
+                best_d = cand_d
+        return best_d, best_er
+
+    guard = mm.ExecutionGuard("auto_revise", max_seconds=45.0, max_iterations=24, soft_rss_mb=1400.0)
+    all_oracle_clear = False
+    if src is not None:
+        try:
+            for _step in range(6):
+                guard.tick(f"oracle_unlock_{_step}")
+                cur_pieces = amo.get_group_pieces(coll)
+                worst_p = None
+                worst_er = None
+                for p in cur_pieces:
+                    best_d, er = _solve_best_pull(p, src)
+                    p["easymold_pull_dir"] = (float(best_d.x), float(best_d.y), float(best_d.z))
+                    if er is not None and not er.is_clear and (worst_er is None or er.blocked_volume_est_mm3 > worst_er.blocked_volume_est_mm3):
+                        worst_p = p
+                        worst_er = er
+                if worst_p is None or worst_er is None:
+                    all_oracle_clear = True
+                    break
+
+                # Evaluate the 3 cardinal cut planes (ordered perpendicular to blocked pull dir first)
+                # and commit the plane that achieves full unlock (0 mm³) or largest blocked-volume reduction!
+                plo, phi = amo._aabb_world(worst_p)
+                pmid = (plo + phi) * 0.5
+                wd = worst_er.pull_dir
+                axes_ord = sorted(range(3), key=lambda k: abs(wd[k]))
+                best_cut_choice = None  # (total_rem_vol, origin, cut_n)
+
+                for ax_k in axes_ord:
+                    guard.tick(f"eval_cut_{_step}_{ax_k}")
+                    cut_n = Vector((1.0 if ax_k == 0 else 0.0, 1.0 if ax_k == 1 else 0.0, 1.0 if ax_k == 2 else 0.0))
+                    # Use exact 3D lock point if comfortably inside piece bbox, else piece midpoint
+                    orig = worst_er.worst_point_3d if worst_er.worst_point_3d is not None else pmid
+                    span_k = max(phi[ax_k] - plo[ax_k], 1e-3)
+                    if orig[ax_k] < plo[ax_k] + 0.15 * span_k or orig[ax_k] > phi[ax_k] - 0.15 * span_k:
+                        orig = pmid
+
+                    # Trial cut on a temporary clone so bad planes never fragment the real piece
+                    tmp_m = worst_p.data.copy()
+                    tmp_o = bpy.data.objects.new("_EM_RevTrial", tmp_m)
+                    tmp_o.matrix_world = worst_p.matrix_world.copy()
+                    coll.objects.link(tmp_o)
+                    trial_subs = rfme.bisect_single_piece_freeform(tmp_o, orig, cut_n, coll)
+                    rem_vol = 1e18
+                    if len(trial_subs) >= 2:
+                        rem_vol = 0.0
+                        for ts in trial_subs:
+                            _td, ter = _solve_best_pull(ts, src)
+                            if ter is not None and not ter.is_clear:
+                                rem_vol += ter.blocked_volume_est_mm3
+                    for ts in trial_subs:
+                        rfme._safe_remove_obj(ts)
+                    if rem_vol < worst_er.blocked_volume_est_mm3 * 0.92:
+                        if best_cut_choice is None or rem_vol < best_cut_choice[0]:
+                            best_cut_choice = (rem_vol, orig, cut_n)
+                        if rem_vol <= 0.1:
+                            break  # Optimal 100%-unlocked cut found immediately!
+
+                if best_cut_choice is None:
+                    break
+
+                _rem_v, chosen_orig, chosen_n = best_cut_choice
+                sub = rfme.bisect_single_piece_freeform(worst_p, chosen_orig, chosen_n, coll)
+                if len(sub) >= 2:
+                    for sp in sub:
+                        sp["easymold_is_piece"] = True
+                        sd, _ser = _solve_best_pull(sp, src)
+                        sp["easymold_pull_dir"] = (float(sd.x), float(sd.y), float(sd.z))
+                    applied_actions.append(
+                        f"Kilitli parça ({worst_er.blocked_depth_max_mm:.1f}mm/{worst_er.blocked_volume_est_mm3:.0f}mm³) "
+                        f"optimal düzlemden bölündü → {len(sub)} parça (kalan engel≈{_rem_v:.1f}mm³)."
+                    )
+                else:
+                    break
+
+            # Final verification pass over all pieces
+            if not all_oracle_clear:
+                final_pieces = amo.get_group_pieces(coll)
+                all_oracle_clear = True
+                for p in final_pieces:
+                    bd, er = _solve_best_pull(p, src)
+                    p["easymold_pull_dir"] = (float(bd.x), float(bd.y), float(bd.z))
+                    if er is not None and not er.is_clear:
+                        all_oracle_clear = False
+        except mm.ExecutionBudgetExceeded as bexc:
+            applied_actions.append(f"Güvenli süre/bellek sınırı: {bexc}")
+
     for r in recs:
         if r.action_type == "REPAIR_MANIFOLD":
-            rep = auto_repair_mold(context=ctx, source=src)
-            applied_actions.append(rep["summary_tr"])
-        elif r.action_type == "ADD_SYMMETRIC_DIAGONAL_CUT":
+            # Only run heavy repair if any piece actually has open edges or >1 island
+            need_rep = any(
+                utils.open_edges(p.data) > 0 or symmetric_cut_engine.count_mesh_islands(p.data) > 1
+                for p in amo.get_group_pieces(coll)
+            )
+            if need_rep:
+                rep = auto_repair_mold(context=ctx, source=src)
+                applied_actions.append(rep["summary_tr"])
+        elif r.action_type == "ADD_SYMMETRIC_DIAGONAL_CUT" and not all_oracle_clear:
             symmetric_cut_engine.clear_cut_tools()
             symmetric_cut_engine.auto_propose_diagonal_cuts(src, context=ctx)
             if symmetric_cut_engine.list_cut_tools():
                 cres = symmetric_cut_engine.apply_cut_tools_to_mold(context=ctx, source=src, remove_tools_after=True)
                 applied_actions.append(cres["summary_tr"])
-        elif r.action_type == "REBUILD_CHANNELS" and src is not None:
+        elif r.action_type == "REBUILD_CHANNELS" and src is not None and not applied_actions:
             amo.auto_generate_mold(src, context=ctx, bake_hardware=True)
             coll = amo.resolve_mold_group(context=ctx, source=src)
             applied_actions.append("Kanallar ve konik pimler yeniden oluşturuldu.")
 
+    # Ensure every piece retains its optimal verified pull vector after any repair/cut
+    if src is not None:
+        for p in amo.get_group_pieces(coll):
+            bd, _er = _solve_best_pull(p, src)
+            p["easymold_pull_dir"] = (float(bd.x), float(bd.y), float(bd.z))
+
+    mm.enforce_memory_budget()
     qa_after = mqa.run_independent_mold_qa(src, coll, props)
     new_ver = int(coll.get("easymold_version", prev_ver + 1))
     return {

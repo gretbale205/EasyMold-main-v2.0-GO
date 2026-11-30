@@ -22,6 +22,7 @@ from mathutils.bvhtree import BVHTree
 
 from . import (
     auto_mold_orchestrator as amo,
+    memory_manager,
     mold_qa_validator as mqa,
     utils,
 )
@@ -40,12 +41,7 @@ def _piece_code(idx: int, is_core: bool) -> str:
 
 def _build_piece_bvh(obj: Any) -> Optional[BVHTree]:
     try:
-        bm = bmesh.new()
-        bm.from_mesh(obj.data)
-        bm.transform(amo._true_matrix_world(obj))
-        tree = BVHTree.FromBMesh(bm)
-        bm.free()
-        return tree
+        return memory_manager.get_bvh(obj, matrix_world=amo._true_matrix_world(obj))
     except Exception:
         return None
 
@@ -140,7 +136,7 @@ def build_assembly_graph(coll: Any, source: Any = None) -> Dict[str, Any]:
         sz = hi - lo
         vol_cm3 = round(max(0.0, float(utils.mesh_volume(p.data))) / 1000.0, 2)
         aabbs.append((code, p, lo, hi))
-        bvhs.append(_build_piece_bvh(p) if len(raw_pieces) <= 80 else None)
+        bvhs.append(_build_piece_bvh(p) if len(raw_pieces) <= 250 else None)
         nodes.append({
             "step": idx,
             "code": code,

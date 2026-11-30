@@ -1,4 +1,0 @@
-﻿Adım,Parça Kodu,Parça Adı,Tür,X (mm),Y (mm),Z (mm),Hacim (cm3),Komşu Parçalar
-1,A1,EM_AutoMold_Part_03,ANA PARÇA,62.3,54.2,215.5,603.17,A2 A3
-2,A2,EM_AutoMold_Part_02,ANA PARÇA,62.3,50.2,215.5,604.44,A1 A3
-3,A3,EM_AutoMold_Part_01,ANA PARÇA,58.4,100.4,215.5,1168.62,A1 A2

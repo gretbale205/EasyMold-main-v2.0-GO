@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Metadata lives in blender_manifest.toml (Blender extension format).
-__version__ = "4.2.0"
+__version__ = "7.0.0"
 bl_info = {
     "name": "EasyMold",
     "author": "Eddy Moncada Garcia",
-    "version": (4, 2, 0),
+    "version": (7, 0, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > EasyMold",
     "description": "Automated 3D-printable mold engineering, verification & multi-variant optimization",
@@ -16,6 +16,19 @@ bl_info = {
 if "bpy" in locals():
     import importlib
     importlib.reload(i18n)
+    importlib.reload(memory_manager)
+    importlib.reload(mesh_proxy_engine)
+    importlib.reload(exact_swept_oracle)
+    importlib.reload(topology_anatomy_analyzer)
+    importlib.reload(robust_predicates)
+    importlib.reload(spatial_index)
+    importlib.reload(mold_merge_engine)
+    importlib.reload(regional_freeform_mold_engine)
+    importlib.reload(adaptive_region_selector)
+    importlib.reload(anatomical_region_visualizer)
+    importlib.reload(quality_gate_engine)
+    importlib.reload(draft_prototype_tester)
+    importlib.reload(hybrid_workflow_engine)
     importlib.reload(analysis)
     importlib.reload(collision_engine)
     importlib.reload(demolding_engine)
@@ -80,7 +93,7 @@ if "bpy" in locals():
 else:
     import os
     import bpy
-    from . import (i18n, analysis, collision_engine, demolding_engine,
+    from . import (i18n, memory_manager, mesh_proxy_engine, exact_swept_oracle, topology_anatomy_analyzer, robust_predicates, spatial_index, mold_merge_engine, regional_freeform_mold_engine, adaptive_region_selector, anatomical_region_visualizer, quality_gate_engine, draft_prototype_tester, hybrid_workflow_engine, analysis, collision_engine, demolding_engine,
                    parting_line_engine, cutting_engine, multi_part_engine, cut_optimizer,
                    clamping_analysis, fastening_engine, animation_engine,
                    material_profiles, pouring_engine, vent_engine, wall_thickness_engine,
@@ -105,6 +118,7 @@ ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def register():
     bpy.utils.register_preset_path(ADDON_DIR)
+    memory_manager.register_depsgraph_invalidation_handler()
     i18n.register()
     properties.register()
     preview.register()
@@ -118,6 +132,7 @@ def unregister():
     preview.unregister()
     properties.unregister()
     i18n.unregister()
+    memory_manager.unregister_depsgraph_invalidation_handler()
     bpy.utils.unregister_preset_path(ADDON_DIR)
 
 

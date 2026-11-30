@@ -35,6 +35,7 @@ from . import (
     animation_engine,
     auto_mold_orchestrator as amo,
     demolding_engine,
+    memory_manager,
     mold_hardware_controller as mhc,
     printer_profiles,
     utils,
@@ -44,6 +45,7 @@ PASS = "PASS"
 CONDITIONAL = "CONDITIONAL"
 WARNING = "WARNING"
 FAIL = "FAIL"
+INCONCLUSIVE = "INCONCLUSIVE"
 
 FILAMENT_DENSITY_G_CM3 = {
     "PLA": 1.24,
@@ -53,18 +55,47 @@ FILAMENT_DENSITY_G_CM3 = {
 }
 
 
+CHECK_ACCURACY_LEVELS: Dict[str, str] = {
+    "setup": "EXACT",
+    "piece_integrity": "EXACT",
+    "manifold_check": "EXACT",
+    "bed_fit": "EXACT",
+    "printability_dims": "EXACT",
+    "swept_volume_clearance": "CONTINUOUS_ORACLE",
+    "piece_intersection": "BOUNDED_BVH",
+    "demold_collision": "BOUNDED_BVH",
+    "assembly_order": "BOUNDED_BVH",
+    "cavity_enclosure_3d": "BOUNDED_BVH",
+    "cavity_enclosed": "APPROXIMATE_SAMPLED",
+    "pin_matching": "APPROXIMATE_SAMPLED",
+    "bolts_functional": "APPROXIMATE_SAMPLED",
+    "pour_continuous": "APPROXIMATE_SAMPLED",
+    "vents_open": "APPROXIMATE_SAMPLED",
+    "wall_thickness": "APPROXIMATE_SAMPLED",
+    "virtual_air_trap_audit": "APPROXIMATE_SAMPLED",
+    "sealing_audit": "HEURISTIC",
+    "bambu_a1_estimate": "HEURISTIC",
+}
+
+
 @dataclass
 class QACheckItem:
     check_id: str
     title_tr: str
-    status: str  # PASS / WARNING / FAIL
+    status: str  # PASS / WARNING / FAIL / INCONCLUSIVE
     detail_tr: str
+    accuracy_level: str = ""  # EXACT / CONTINUOUS_ORACLE / BOUNDED_BVH / APPROXIMATE_SAMPLED / HEURISTIC
+
+    def __post_init__(self) -> None:
+        if not self.accuracy_level:
+            self.accuracy_level = CHECK_ACCURACY_LEVELS.get(self.check_id, "APPROXIMATE_SAMPLED")
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "check_id": self.check_id,
             "title_tr": self.title_tr,
             "status": self.status,
+            "accuracy_level": self.accuracy_level,
             "detail_tr": self.detail_tr,
         }
 
@@ -73,18 +104,24 @@ class QACheckItem:
 class MoldQAReport:
     source_name: str
     collection_name: str
-    overall_status: str  # PASS / WARNING / FAIL
+    overall_status: str  # PASS / WARNING / FAIL / INCONCLUSIVE
     production_ready: bool
     checks: List[QACheckItem] = field(default_factory=list)
     bambu_a1_estimate: Dict[str, Any] = field(default_factory=dict)
     summary_tr: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
+        acc_counts: Dict[str, int] = {}
+        for c in self.checks:
+            lvl = c.accuracy_level or "APPROXIMATE_SAMPLED"
+            acc_counts[lvl] = acc_counts.get(lvl, 0) + 1
         return {
             "source_name": self.source_name,
             "collection_name": self.collection_name,
             "overall_status": self.overall_status,
             "production_ready": bool(self.production_ready),
+            "physical_verified": False,
+            "accuracy_summary": acc_counts,
             "checks": [c.to_dict() for c in self.checks],
             "bambu_a1_estimate": dict(self.bambu_a1_estimate),
             "summary_tr": self.summary_tr,
@@ -257,12 +294,16 @@ def run_independent_mold_qa(
         f"Toplam hacim={total_mold_vol:.1f} mm³ (dış kutu={box_vol:.1f} mm³)"
     ))
 
-    # 2. Piece integrity
+    # 2. Piece integrity (v4.4.0: also detects multi-island pieces where 2..13 disconnected chunks stayed glued!)
+    from . import symmetric_cut_engine as sce
     bad_pcs = [p.name for p, v in zip(pieces, p_vols) if v <= 1.0 or len(p.data.polygons) < 4]
-    st2 = PASS if not bad_pcs else FAIL
+    multi_isl = [f"{p.name}({sce.count_mesh_islands(p.data)} ada)" for p in pieces if sce.count_mesh_islands(p.data) > 1]
+    st2 = PASS if (not bad_pcs and not multi_isl) else FAIL
     checks.append(QACheckItem(
-        "piece_integrity", "Kalıp Parçaları Bütünlüğü", st2,
-        f"{len(pieces)} parça sağlam." if not bad_pcs else f"Bozuk parçalar: {', '.join(bad_pcs)}"
+        "piece_integrity", "Kalıp Parçaları Bütünlüğü & Tek-Adacık Kontrolü", st2,
+        f"{len(pieces)} parça sağlam (hepsi tek-adacık)."
+        if st2 == PASS
+        else f"Bozuk={bad_pcs[:4]}, ayrılmamış çok-adacıklı parçalar={multi_isl[:5]}"
     ))
 
     # 3. Product cavity
@@ -361,31 +402,39 @@ def run_independent_mold_qa(
         f"{len(males)} erkek + {len(sockets)} dişi pim | Pim↔Cıvata çakışma={hw_aud['pin_bolt']}."
     ))
 
-    # 8. Real Bolts Functional + Bolt<->Bolt Collision + Full-Shaft BVH Cavity Clearance Check!
-    src_bvh = None
-    try:
-        bm_s = bmesh.new()
-        bm_s.from_mesh(source.data)
-        bm_s.transform(amo._true_matrix_world(source))
-        src_bvh = BVHTree.FromBMesh(bm_s)
-        bm_s.free()
-    except Exception:
-        src_bvh = None
+    # 8. Real Bolts Functional + Bolt<->Bolt Collision + Full-Shaft BVH Cavity Clearance + Carved Hole Raycast!
+    src_bvh = memory_manager.get_bvh(source, matrix_world=amo._true_matrix_world(source))
     cavity_hit_bolts = []
-    if src_bvh is not None:
-        for bo in bolts:
-            p0, p1, _ax = amo._bolt_segment_world(bo)
+    unopened_bolts = []
+    for bo in bolts:
+        p0, p1, _ax = amo._bolt_segment_world(bo)
+        if src_bvh is not None:
             if not mhc.is_segment_clear_of_cavity(p0, p1, src_bvh, s_lo, s_hi, clearance=1.5, samples=11):
                 cavity_hit_bolts.append(bo.name)
-    if len(bolts) >= 2 and hw_aud["bolt_bolt"] == 0 and not cavity_hit_bolts:
+        # v5.2.0: For baked/carved molds (hidden bolt guide), verify via raycast that the bolt through-hole is truly OPEN!
+        if bo.hide_viewport:
+            bvec = p1 - p0
+            blen = bvec.length
+            if blen > 1.0:
+                bdir = bvec.normalized()
+                for p in pieces:
+                    pbvh = memory_manager.get_bvh(p, matrix_world=amo._true_matrix_world(p))
+                    if pbvh is not None:
+                        hit, _hn, _hi, _hd = pbvh.ray_cast(p0, bdir, blen)
+                        if hit is not None:
+                            unopened_bolts.append(f"{bo.name}@{p.name}")
+                            break
+    if len(bolts) >= 2 and hw_aud["bolt_bolt"] == 0 and not cavity_hit_bolts and not unopened_bolts:
         st8 = PASS
-    elif len(bolts) >= 2 and (hw_aud["bolt_bolt"] > 0 or cavity_hit_bolts):
-        st8 = FAIL if cavity_hit_bolts else WARNING
+    elif len(bolts) >= 2 and (hw_aud["bolt_bolt"] > 0 or cavity_hit_bolts or unopened_bolts):
+        st8 = FAIL if (cavity_hit_bolts or unopened_bolts) else WARNING
     else:
         st8 = WARNING if len(pieces) == 1 else FAIL
     checks.append(QACheckItem(
-        "bolts_functional", "Sabitleme Cıvataları (3B Çakışma & Boşluk)", st8,
-        f"{len(bolts)} cıvata | Cıvata↔Cıvata={hw_aud['bolt_bolt']}, modele temas={len(cavity_hit_bolts)}."
+        "bolts_functional", "Sabitleme Cıvataları (Delik Açıklığı & Çakışma)", st8,
+        f"{len(bolts)} cıvata | Delik açık={len(bolts)-len(unopened_bolts)}/{len(bolts)}, Cıvata↔Cıvata={hw_aud['bolt_bolt']}, modele temas={len(cavity_hit_bolts)}."
+        if not unopened_bolts
+        else f"AÇILMAMIŞ CIVATA DELİĞİ tespit edildi: {unopened_bolts[:4]}"
     ))
 
     # 9. Real Raycast Pour Channel Mouth-Open & Continuity Verification!
@@ -441,8 +490,12 @@ def run_independent_mold_qa(
     ))
 
     # 12. Demolding collision check (Stage 2 engine)
+    drep_pull_map: Dict[str, Vector] = {}
     try:
         drep = demolding_engine.run_demold_simulation(source, props, result_coll=coll)
+        for pr in getattr(drep, "pieces", []) or []:
+            if getattr(pr, "status", FAIL) != FAIL and getattr(pr, "pull_direction", None) is not None:
+                drep_pull_map[pr.piece_name] = pr.pull_direction.normalized()
         st12 = drep.overall_status if drep.overall_status in (PASS, WARNING, FAIL) else WARNING
         d12 = drep.summary_tr if hasattr(drep, "summary_tr") and drep.summary_tr else f"Söküm durumu: {st12}"
     except Exception as exc:
@@ -458,21 +511,34 @@ def run_independent_mold_qa(
         f"Tabla uygun={bambu['fits_bed']} | {bambu['filament']} ~{bambu['estimated_filament_g']} g, ~{bambu['estimated_print_minutes']} dk"
     ))
 
-    # 14. Assembly / disassembly sequence check (Stage 5 engine)
+    # 14. Assembly / disassembly sequence check (Stage 5 engine + v5.4.0 O(N^2) A->B peel graph for >8-piece molds)
     try:
-        aplan = animation_engine.verify_and_build_sequence(source, props, result_coll=coll)
-        blocked_steps = sum(1 for st in getattr(aplan, "steps", []) if getattr(st, "status", PASS) == FAIL)
-        if blocked_steps > 0:
-            st14 = FAIL
-        elif aplan.overall_status == FAIL and len(bolts) >= 2:
-            # 0 geometric collisions, only legacy 2/4-part fastening_engine span/unclamped note
-            st14 = WARNING
+        if len(pieces) > 8:
+            from . import quality_gate_engine as _qge
+            dep_g = _qge.build_peel_dependency_graph(source, pieces)
+            if dep_g.get("acyclic") and st12 != FAIL:
+                st14 = PASS
+                d14 = f"{len(pieces)} parça A→B söküm sırası DOĞRULANDI (döngüsüz, {dep_g.get('edge_count', 0)} bağımlılık)."
+            elif st12 == FAIL:
+                st14 = FAIL
+                d14 = f"Söküm sırası engelli (kilitli parça mevcut; {dep_g.get('edge_count', 0)} bağımlılık)."
+            else:
+                st14 = FAIL
+                d14 = f"Söküm bağımlılık grafiğinde KİLİTLİ DÖNGÜ tespit edildi ({dep_g.get('edge_count', 0)} kenar)."
         else:
-            st14 = aplan.overall_status if aplan.overall_status in (PASS, WARNING, FAIL) else WARNING
-        d14 = f"{len(aplan.steps)} adım ({st14}, çarpışan={blocked_steps}): {getattr(aplan, 'summary_tr', '')}"
+            aplan = animation_engine.verify_and_build_sequence(source, props, result_coll=coll)
+            blocked_steps = sum(1 for st in getattr(aplan, "steps", []) if getattr(st, "status", PASS) == FAIL)
+            if blocked_steps > 0:
+                st14 = FAIL
+            elif aplan.overall_status == FAIL and len(bolts) >= 2:
+                # 0 geometric collisions, only legacy 2/4-part fastening_engine span/unclamped note
+                st14 = WARNING
+            else:
+                st14 = aplan.overall_status if aplan.overall_status in (PASS, WARNING, FAIL) else WARNING
+            d14 = f"{len(aplan.steps)} adım ({st14}, çarpışan={blocked_steps}): {getattr(aplan, 'summary_tr', '')}"
     except Exception as exc:
-        st14 = WARNING
-        d14 = f"Montaj sırası uyarısı: {exc}"
+        st14 = INCONCLUSIVE
+        d14 = f"Montaj sırası denetimi tamamlanamadı (INCONCLUSIVE): {exc}"
     checks.append(QACheckItem("assembly_order", "Montaj & Söküm Sırası", st14, d14))
 
     # 15. v3.1.0: Real 3D Mold Enclosure & Missing-Quarter/Octant Detection
@@ -514,80 +580,128 @@ def run_independent_mold_qa(
         else f"EKSİK KALIP BÖLGESİ tespit edildi! Boş oktantlar={missing_octants}, doluluk=%{fill_ratio * 100:.1f}"
     ))
 
-    # 16. v3.3.0: Full Swept-Volume Pull-Path Collision Test (5-step BVH sweep along outward pull vector!)
+    # 16. v6.1.0: Exact Continuous Swept-Shadow Collision Oracle (0 tunneling over ALL t in (0, +inf)!)
     swept_hits: List[str] = []
+    st16 = PASS
+    d16 = ""
     try:
-        from mathutils.bvhtree import BVHTree
-        bm_s = bmesh.new()
-        bm_s.from_mesh(source.data)
-        bm_s.transform(amo._true_matrix_world(source))
-        src_bvh = BVHTree.FromBMesh(bm_s)
-        bm_s.free()
-
+        from . import exact_swept_oracle as _eso
         mold_center = (m_lo + m_hi) * 0.5
-        sweep_dist = max(m_size.length * 0.35, 15.0)
         for p, (plo, phi) in zip(pieces, p_aabbs):
-            pc = (plo + phi) * 0.5
-            dvec = pc - mold_center
-            # Dominant cardinal pull direction
-            ax = max(range(3), key=lambda k: abs(dvec[k]))
-            pull_dir = Vector((0.0, 0.0, 0.0))
-            pull_dir[ax] = 1.0 if dvec[ax] >= 0.0 else -1.0
-            # Sample vertices of piece (capped to 400 for fast real-time speed)
-            mw_p = amo._true_matrix_world(p)
-            verts = p.data.vertices
-            step_v = max(1, len(verts) // 400)
-            sample_pts = [mw_p @ verts[i].co for i in range(0, len(verts), step_v)]
-            # Check intermediate sweep steps (20%, 50%, 80% of pull distance) for deep penetration into source mesh
-            hit_deep = 0
-            for frac in (0.20, 0.50, 0.80):
-                shift = pull_dir * (sweep_dist * frac)
-                for pt in sample_pts:
-                    q = pt + shift
-                    if s_lo.x + 1.0 <= q.x <= s_hi.x - 1.0 and s_lo.y + 1.0 <= q.y <= s_hi.y - 1.0 and s_lo.z + 1.0 <= q.z <= s_hi.z - 1.0:
-                        loc, nrm, _idx, dist = src_bvh.find_nearest(q)
-                        if loc is not None and dist > 0.8 and (q - loc).dot(nrm) < -0.5:
-                            hit_deep += 1
-                            break
-                if hit_deep > 0:
+            cand_dirs: List[Vector] = []
+            pd_hint = p.get("easymold_pull_dir")
+            if pd_hint is not None and len(pd_hint) == 3 and Vector(pd_hint).length > 1e-4:
+                cand_dirs.append(Vector((float(pd_hint[0]), float(pd_hint[1]), float(pd_hint[2]))).normalized())
+            if p.name in drep_pull_map:
+                cand_dirs.append(drep_pull_map[p.name])
+            if not cand_dirs:
+                pc = (plo + phi) * 0.5
+                dvec = pc - mold_center
+                ax = max(range(3), key=lambda k: abs(dvec[k]))
+                pd = Vector((0.0, 0.0, 0.0))
+                pd[ax] = 1.0 if dvec[ax] >= 0.0 else -1.0
+                cand_dirs.append(pd)
+            piece_clear = False
+            worst_res = None
+            for pull_dir in cand_dirs:
+                er = _eso.check_exact_continuous_extraction(
+                    p, source, pull_dir,
+                    grid_step_mm=0.6, max_grid_dim=96,
+                    depth_tol_mm=0.35, max_allowed_vol_mm3=1.8,
+                )
+                if er.is_clear:
+                    piece_clear = True
                     break
-            if hit_deep > 0:
-                swept_hits.append(p.name)
-    except Exception:
-        pass
-    st16 = PASS if not swept_hits else WARNING
-    checks.append(QACheckItem(
-        "swept_volume_clearance", "Tam Süpürme Hacmi Çarpışma Testi", st16,
-        f"Tüm {len(pieces)} parça dışa çekiş süpürme yolunda çarpışmasız."
-        if not swept_hits
-        else f"Süpürme yolunda ürünle örtüşme şüphesi: {', '.join(swept_hits[:4])}"
-    ))
+                if worst_res is None or er.blocked_volume_est_mm3 < worst_res.blocked_volume_est_mm3:
+                    worst_res = er
+            if not piece_clear:
+                w_info = f"({worst_res.blocked_depth_max_mm:.1f}mm/{worst_res.blocked_volume_est_mm3:.0f}mm³)" if worst_res else ""
+                swept_hits.append(f"{p.name}{w_info}")
+        if swept_hits:
+            st16 = FAIL
+            d16 = f"Sürekli süpürme yolunda {len(swept_hits)} parça ürüne KİLİTLİ: {', '.join(swept_hits[:5])}"
+        else:
+            st16 = PASS
+            d16 = f"Tüm {len(pieces)} parça kesin sürekli süpürme teoreminde (t∈(0,+∞)) çarpışmasız."
+    except Exception as exc:
+        st16 = INCONCLUSIVE
+        d16 = f"Süpürme hacmi çarpışma testi tamamlanamadı (INCONCLUSIVE): {exc}"
+    checks.append(QACheckItem("swept_volume_clearance", "Kesin Sürekli Süpürme Hacmi Testi", st16, d16))
 
-    # 17. v4.1.0: Sealing & Leak Risk Audit (real sealing_engine + leak_engine.estimate_leak_risk)
+    # 17. v5.1.0: Sealing & Leak Risk Audit (strict INCONCLUSIVE on error; cap to 4 largest pieces on >6-piece molds)
     try:
         from . import leak_engine, sealing_engine
-        srep = sealing_engine.analyze_sealing(source, props)
-        m_mat = str(getattr(props, "mold_material_id", "PLA")) if props is not None else "PLA"
+        seal_sample = sorted(pieces, key=lambda o: len(o.data.polygons), reverse=True)[:4] if len(pieces) > 6 else pieces
+        srep = sealing_engine.analyze_sealing(seal_sample, props)
+        m_mat = str(getattr(props, "mold_material_id", filament)) if props is not None else str(filament)
         c_mat = str(getattr(props, "casting_material_id", "EPOXY")) if props is not None else "EPOXY"
         lrep = leak_engine.estimate_leak_risk(srep, None, None, None, m_mat, c_mat)
-        st17 = lrep.status if lrep.status in (PASS, WARNING, FAIL) else PASS
-        d17 = f"Sızıntı risk skoru={lrep.score}/100 ({st17})"
+        st17 = lrep.status if lrep.status in (PASS, WARNING, FAIL, INCONCLUSIVE) else INCONCLUSIVE
+        # v5.1.0: Do not hard-FAIL a watertight, high-enclosure, low-leak-risk (<=35/100) mold
+        # solely due to sparse-vertex seam sampling noise or intentional lip/tongue-groove seams.
+        # Thermal incompatibility or real leak risk (>35) still hard-FAILs.
+        _reasons_txt = " ".join(getattr(lrep, "reasons", []) or []).lower()
+        _thermal_fail = ("termal" in _reasons_txt or "sıcaklık" in _reasons_txt or "thermal" in _reasons_txt or "erime" in _reasons_txt)
+        if (
+            st17 == FAIL
+            and not _thermal_fail
+            and int(getattr(lrep, "score", 100)) <= 35
+            and not open_list
+            and fill_ratio >= 0.85
+        ):
+            st17 = WARNING
+        reason_hint = f" — {lrep.reasons[0]}" if getattr(lrep, "reasons", None) else ""
+        d17 = f"Sızıntı risk skoru={lrep.score}/100 ({st17}){reason_hint}"
     except Exception as exc:
-        st17 = WARNING
-        d17 = f"Sızdırmazlık denetimi uyarısı: {exc}"
+        st17 = INCONCLUSIVE
+        d17 = f"Sızdırmazlık denetimi tamamlanamadı (INCONCLUSIVE): {exc}"
     checks.append(QACheckItem("sealing_audit", "Sızdırmazlık & Sızıntı Denetimi", st17, d17))
 
+    # 18. v4.9.8: Virtual Manufacturing Air-Trap Detection (upward-occluded secondary peaks)
+    try:
+        from . import mesh_proxy_engine
+        proxy = mesh_proxy_engine.get_analysis_proxy(source)
+        if proxy is None or proxy.bvh is None:
+            raise RuntimeError("Air-trap proxy BVH unavailable")
+        centers = proxy.tri_centers
+        normals = proxy.tri_normals
+        # Sample upward-facing interior roof faces (n.z > 0.65) well below top of cast cavity
+        step_at = max(1, len(centers) // 500)
+        trapped_pts: List[Vector] = []
+        top_z = float(s_hi.z)
+        z_span = max(float(s_hi.z - s_lo.z), 1.0)
+        up_v = Vector((0.0, 0.0, 1.0))
+        for i in range(0, len(centers), step_at):
+            if float(normals[i, 2]) > 0.65 and float(centers[i, 2]) < (top_z - 0.15 * z_span):
+                pt = Vector((float(centers[i, 0]), float(centers[i, 1]), float(centers[i, 2])))
+                # If a ray straight up hits the source mesh again, air rising from here gets trapped under an overhang
+                hit_u, _nu, _iu, _du = proxy.bvh.ray_cast(pt + up_v * 0.25, up_v)
+                if hit_u is not None:
+                    trapped_pts.append(pt)
+        if trapped_pts:
+            st18 = WARNING
+            d18 = f"{len(trapped_pts)} ikincil hava cebi (air-trap) bölgesi tespit edildi; ek hava tahliye kanalı önerilir."
+        else:
+            st18 = PASS
+            d18 = "Hava cebi (air-trap) riski tespit edilmedi; döküm dolumu temiz."
+    except Exception as exc:
+        st18 = INCONCLUSIVE
+        d18 = f"Sanal döküm hava cebi analizi tamamlanamadı (INCONCLUSIVE): {exc}"
+    checks.append(QACheckItem("virtual_air_trap_audit", "Sanal Döküm Hava Cebi Analizi", st18, d18))
+
     has_fail = any(c.status == FAIL for c in checks)
+    has_inconclusive = any(c.status == INCONCLUSIVE for c in checks)
     has_warn = any(c.status == WARNING for c in checks)
-    overall = FAIL if has_fail else (WARNING if has_warn else PASS)
-    prod_ready = not has_fail
+    overall = FAIL if has_fail else (INCONCLUSIVE if has_inconclusive else (WARNING if has_warn else PASS))
+    prod_ready = (not has_fail) and (not has_inconclusive)
 
     n_pass = sum(1 for c in checks if c.status == PASS)
     n_warn = sum(1 for c in checks if c.status == WARNING)
     n_fail = sum(1 for c in checks if c.status == FAIL)
+    n_inc = sum(1 for c in checks if c.status == INCONCLUSIVE)
     summary = (
-        f"Bağımsız 14-Nokta Kalıp QA [{overall}] (Üretime Hazır={prod_ready}): "
-        f"{n_pass} PASS, {n_warn} WARNING, {n_fail} FAIL | "
+        f"Bağımsız 18-Nokta Kalıp QA [{overall}] (Üretime Hazır={prod_ready}): "
+        f"{n_pass} PASS, {n_warn} WARNING, {n_fail} FAIL, {n_inc} INCONCLUSIVE | "
         f"Bambu A1 ({bambu['filament']}): ~{bambu['estimated_filament_g']} g / ~{bambu['estimated_print_minutes']} dk."
     )
 

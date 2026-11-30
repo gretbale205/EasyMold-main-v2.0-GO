@@ -1906,12 +1906,39 @@ class EASYMOLD_OT_wizard_analyze(bpy.types.Operator):
             return {'CANCELLED'}
         props = context.scene.easymold_props
         res = advanced_topology_analyzer.analyze_model_semantic(source)
-        context.scene.easymold_wizard_analysis = res.turkish_summary
+        # v4.5.0 + v6.2.0 + v7.0.0: Zonal Easy/Hard + Domain + Mesh-Topology Candidate Regions + Visual-Only Hints
+        from . import (
+            anatomical_region_visualizer as arv,
+            geometric_accessibility_engine as gae,
+            memory_manager as mm,
+            topology_anatomy_analyzer as taa,
+        )
+        zres = gae.analyze_easy_hard_zones(source, n_fibonacci=24, max_samples=500)
+        drep = taa.analyze_domain_and_topology(source)
+        reg_rep = arv.decompose_geometric_regions(source)
+        vhints = taa.inspect_material_color_hints(source)
+        full_summary = f"{drep.summary_tr} | {reg_rep.get('note_tr', '')} | {res.turkish_summary} | {zres['summary_tr']}"
+        context.scene.easymold_wizard_analysis = full_summary
+        context.scene["easymold_hard_zones_json"] = json.dumps(zres, ensure_ascii=False)
+        context.scene["easymold_domain_json"] = json.dumps(drep.to_dict(), ensure_ascii=False)
+        context.scene["easymold_regions_json"] = json.dumps(reg_rep, ensure_ascii=False)
+        context.scene["easymold_visual_hints_json"] = json.dumps(vhints, ensure_ascii=False)
+        context.scene.easymold_wizard_short_status = (
+            f"{drep.domain_tr} (%{drep.confidence*100:.0f}) | Simetri={drep.bilateral_symmetry_axis} | "
+            f"Kilit=%{drep.hard_zone_pct:.1f} | Yöntem={drep.recommended_workflow}"
+        )
+        if drep.warnings_tr:
+            context.scene.easymold_wizard_short_advice = drep.warnings_tr[0][:120]
+        else:
+            context.scene.easymold_wizard_short_advice = (
+                f"Önerilen yöntem: {drep.recommended_workflow} (Ayrım={drep.recommended_parting_axis})"
+            )
+        mm.enforce_memory_budget()
 
         fit = printer_profiles.check_printer_and_material(
             res.bbox_mm,
             printer_id=getattr(props, "wizard_printer_profile", "BAMBU_256"),
-            cast_preset_id=getattr(props, "wizard_cast_preset", "SILICONE_TIN"),
+            cast_preset_id=getattr(props, "wizard_cast_preset", "RESIN_EPOXY"),
             margin_mm=float(getattr(props, "margin", 10.0)),
         )
         context.scene.easymold_wizard_fit_summary = fit.summary_tr
@@ -1919,10 +1946,10 @@ class EASYMOLD_OT_wizard_analyze(bpy.types.Operator):
         vset = getattr(context.scene, "easymold_variant_settings", None)
         if vset is not None:
             vset.semantic_analysis_json = json.dumps(res.to_dict(), ensure_ascii=False)
-            vset.semantic_analysis_summary = res.turkish_summary
+            vset.semantic_analysis_summary = full_summary
             vset.last_error_report_text = ""
         level = 'INFO' if (res.status == 'PASS' and fit.status == 'PASS') else 'WARNING'
-        self.report({level}, f"{res.turkish_summary} | {fit.summary_tr}")
+        self.report({level}, f"{full_summary} | {fit.summary_tr}")
         return {'FINISHED'}
 
 
@@ -2441,11 +2468,12 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
         if res_c is not None and not res_c.name.startswith("EM_AutoMold_"):
             return bpy.ops.object.easymold_export()
 
-        # 2. Otherwise export the Stage 11B AutoMold collection pieces via export.export_pieces
-        coll_name = f"EM_AutoMold_{source.name}"
-        coll = bpy.data.collections.get(coll_name)
+        # 2. Otherwise resolve the active EasyMold collection (EM_AutoMold_*, EM_v7_*, EM_Regional_*, etc.)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
         if coll is None:
-            self.report({'WARNING'}, "Önce '2. Kalıbı Otomatik Üret' adımını çalıştırın.")
+            coll = bpy.data.collections.get(f"EM_AutoMold_{source.name}")
+        if coll is None:
+            self.report({'WARNING'}, "Önce kalıp oluşturun ('Anatomik Akıllı Kalıp' veya '3. Kalıbı Oluştur').")
             return {'CANCELLED'}
 
         pieces = auto_mold_orchestrator.get_group_pieces(coll)
@@ -2454,6 +2482,21 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             return {'CANCELLED'}
 
         props = context.scene.easymold_props
+        # v6.3.0 / v7.0.0 Strict Pre-Export Gate: NEVER export failed/unverified candidates silently!
+        qa = mold_qa_validator.run_independent_mold_qa(source, coll, props)
+        is_ready = bool(qa.production_ready) and (coll.get("easymold_production_ready", True) is not False)
+        force_exp = bool(getattr(props, "force_export", False))
+        if (not is_ready) and (not force_exp):
+            failed_ids = [c.check_id for c in qa.checks if c.status in (mold_qa_validator.FAIL, mold_qa_validator.INCONCLUSIVE)]
+            msg = (
+                f"DIŞA AKTARIM ENGELLENDİ (Export Gate): Kalıp bağımsız QA'dan geçemedi "
+                f"(Durum={qa.overall_status}, Üretime Hazır=False, Hatalar={failed_ids}). "
+                "Önce kalıbı revize edin veya Silikon + Mother Mold akışını kullanın."
+            )
+            context.scene.easymold_wizard_short_status = msg[:160]
+            self.report({'ERROR'}, msg)
+            return {'CANCELLED'}
+
         folder = bpy.path.abspath(props.export_folder) if getattr(props, "export_folder", "") else ""
         if not folder or not os.path.isabs(folder):
             folder = os.path.join(_resolve_report_dir(context.scene), "easymold_export")
@@ -2461,8 +2504,6 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
 
         try:
             paths, _info = export.export_pieces(pieces, folder, fmt, source.name)
-            # Roadmap Stage 7 (v2.5.0): Write independent QA JSON + Turkish Assembly/Casting/Bambu-A1 Instructions!
-            qa = mold_qa_validator.run_independent_mold_qa(source, coll, props)
             qa_path = os.path.join(folder, "mold_qa_report.json")
             with open(qa_path, "w", encoding="utf-8") as qf:
                 json.dump(qa.to_dict(), qf, indent=2, ensure_ascii=False)
@@ -2515,6 +2556,195 @@ class EASYMOLD_OT_wizard_export(bpy.types.Operator):
             return {'CANCELLED'}
 
         self.report({'INFO'}, f"Üretim paketi dışa aktarıldı ({fmt}): {len(paths)} dosya + QA & talimat -> {folder}")
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_generate_adaptive_regional(bpy.types.Operator):
+    """v6.3.0 / v7.0.0: Anatomik ve serbest açılı bölgesel adayları bellek/zaman bütçesiyle kıyasla, en iyi QA onaylı kalıbı seç."""
+    bl_idname = "object.easymold_generate_adaptive_regional"
+    bl_label = "Anatomik / Serbest Açılı Akıllı Kalıp"
+    bl_description = "Organik/çoklu kilitli modellerde birden fazla serbest açılı bölgesel adayı bellek korumasıyla kıyaslar ve yalnız bağımsız QA'dan geçeni üretime hazır işaretler"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    max_candidates: bpy.props.IntProperty(name="Aday Sayısı", default=3, min=1, max=5)
+
+    def execute(self, context):
+        from . import adaptive_region_selector as ars, auto_mold_orchestrator as amo
+        props = getattr(context.scene, "easymold_props", None)
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+
+        res = ars.generate_best_regional_candidate(
+            src,
+            props,
+            context=context,
+            max_candidates=int(self.max_candidates),
+            keep_failed_best=True,
+        )
+        cands = res.get("candidates", [])
+        alts = res.get("alternatives", [])
+        context.scene["easymold_adaptive_candidates_json"] = json.dumps(
+            {"candidates": cands, "alternatives": alts, "stopped_reason": res.get("stopped_reason", "")},
+            ensure_ascii=False,
+        )
+
+        best = res.get("result") or {}
+        ready = bool(res.get("production_ready", False))
+        n_cands = len(cands)
+        n_pcs = int(best.get("piece_count", 0) or 0)
+        title = str(best.get("title_tr", "Bölgesel Aday"))
+
+        if ready:
+            status_txt = f"PASS (Üretime Hazır=True): {title} ({n_pcs} parça, {n_cands} aday kıyaslandı, {res.get('elapsed_s', 0)}s)"
+            adv_txt = f"Kazanan aday bağımsız QA onaylı ({n_pcs} parça). Dışa Aktar ile STL/3MF alabilirsiniz."
+            level = 'INFO'
+        else:
+            warn_txt = res.get("warning") or "Hiçbir sert aday bağımsız QA'dan geçemedi."
+            status_txt = f"FAIL (Üretime Hazır=False): {n_cands} aday denendi, en iyi={n_pcs} parça. {warn_txt}"
+            adv_txt = (
+                "Sert kalıpta kilit kaldı: 'Silikon + Mother Mold Kabuğu Oluştur' alternatifini kullanın (export gate aktif)."
+            )
+            level = 'WARNING'
+
+        context.scene.easymold_wizard_short_status = status_txt[:160]
+        context.scene.easymold_wizard_short_advice = adv_txt[:120]
+        if props is not None and hasattr(props, "wizard_qa_summary"):
+            props.wizard_qa_summary = best.get("qa_report", {}).get("summary_tr", status_txt)
+
+        if not res.get("ok") and not cands:
+            self.report({'ERROR'}, res.get("stopped_reason") or "Adaptif bölgesel kalıp üretimi başarısız.")
+            return {'CANCELLED'}
+        self.report({level}, status_txt)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_paint_anatomical_regions(bpy.types.Operator):
+    """v7.0.0 Native Blender 5.3: Saf mesh topolojisi/geometrisi ile aday bölgeleri tespit edip ColorAttribute üzerine boya (topoloji değişmez)."""
+    bl_idname = "object.easymold_paint_anatomical_regions"
+    bl_label = "Bölge Haritası (Blender 5.3)"
+    bl_description = "Modeli renk/materyalden bağımsız olarak saf topoloji ve geometriye göre aday bölgelere ayırır ve Blender 5.3 ColorAttribute üzerinde görselleştirir"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import anatomical_region_visualizer as arv, auto_mold_orchestrator as amo
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+        rep = arv.decompose_geometric_regions(src)
+        if not rep.get("ok"):
+            self.report({'ERROR'}, rep.get("error", "Bölge analizi başarısız."))
+            return {'CANCELLED'}
+        paint_res = arv.paint_region_overlay_blender53(src, rep)
+        context.scene["easymold_regions_json"] = json.dumps(rep, ensure_ascii=False)
+        msg = paint_res.get("summary_tr") or rep.get("note_tr", "")
+        context.scene.easymold_wizard_short_status = msg[:160]
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_generate_regional_freeform_mold(bpy.types.Operator):
+    """Bölgesel (kanat/kol/bacak/gövde) & serbest açılı asimetrik kesimle 18-nokta QA'dan geçen üretime hazır kalıp üret."""
+    bl_idname = "object.easymold_generate_regional_freeform_mold"
+    bl_label = "Bölgesel & Serbest Kesimli Kalıp (QA Onaylı)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        # v6.3.0 / v7.0.0: Delegate to adaptive_region_selector so ALL diverse candidates are compared fairly under RAM/time guards!
+        return bpy.ops.object.easymold_generate_adaptive_regional(max_candidates=3)
+
+
+class EASYMOLD_OT_freeform_cut_selected_piece(bpy.types.Operator):
+    """Seçili 1 veya birden fazla kalıp parçasını +X/+Y/+Z, taslak ve Simetrik Kesim çizgileriyle kes (diğer parçalara dokunmadan)."""
+    bl_idname = "object.easymold_freeform_cut_selected_piece"
+    bl_label = "Seçili Parçaları Kesim Çizgileriyle Kes"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import regional_freeform_mold_engine as rfme, mold_qa_validator as mqa, auto_mold_orchestrator as amo
+        res = rfme.cut_selected_pieces_with_cut_lines(list(context.selected_objects), context=context)
+        if not res.get("ok"):
+            self.report({'ERROR'}, res.get("summary_tr", "Kesim başarısız."))
+            return {'CANCELLED'}
+        # EM-0707: Automatic re-verification after manual user cut edit!
+        props = getattr(context.scene, "easymold_props", None)
+        src = amo.resolve_real_source(context)
+        coll = amo.resolve_mold_group(context=context, source=src) if src is not None else None
+        extra = ""
+        if src is not None and coll is not None:
+            try:
+                qa = mqa.run_independent_mold_qa(src, coll, props)
+                if props is not None and hasattr(props, "wizard_qa_summary"):
+                    props.wizard_qa_summary = qa.summary_tr
+                extra = f" | QA={qa.overall_status} (Üretime Hazır={qa.production_ready})"
+            except Exception:
+                pass
+        self.report({'INFO'}, res["summary_tr"] + extra)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_draft_prototype_test(bpy.types.Operator):
+    """Hızlı taslak model ile kalıbı kurup G1-G7 kalite kapılarını, temasları ve A→B söküm grafiğini test et."""
+    bl_idname = "object.easymold_draft_prototype_test"
+    bl_label = "Taslak Prototip Testi & G1–G7"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import draft_prototype_tester as dpt, auto_mold_orchestrator as amo
+        props = getattr(context.scene, "easymold_props", None)
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+        res = dpt.run_draft_prototype_test(src, props, keep_draft_mold=False, context=context)
+        if props is not None and hasattr(props, "wizard_qa_summary"):
+            props.wizard_qa_summary = res.get("summary_tr", "")
+        level = 'INFO' if res.get("digital_pass") else 'WARNING'
+        self.report({level}, res.get("summary_tr", "Taslak test tamamlandı."))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_hybrid_compare_workflows(bpy.types.Operator):
+    """Aynı model için 3 farklı üretim yöntemini (Sert Bölgesel / Silikon+Mother Mold / Ağır Hizmet) G1-G6 & WP-09 ile karşılaştır."""
+    bl_idname = "object.easymold_hybrid_compare_workflows"
+    bl_label = "Hibrit 3-Yöntem Karşılaştır"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import hybrid_workflow_engine as hwe, auto_mold_orchestrator as amo
+        props = getattr(context.scene, "easymold_props", None)
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+        cast_mat = str(getattr(props, "casting_material_id", "EPOXY")) if props is not None else "EPOXY"
+        res = hwe.compare_hybrid_workflows(src, props, casting_material=cast_mat, context=context)
+        if props is not None and hasattr(props, "wizard_qa_summary"):
+            props.wizard_qa_summary = res.get("summary_tr", "")
+        self.report({'INFO'}, res.get("summary_tr", "Hibrit karşılaştırma tamamlandı."))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_build_silicone_mother_mold(bpy.types.Operator):
+    """Seçili model için 2 aşamalı çıkarılabilirlik analiziyle Silikon Kalıp + 2 Parça Mother Mold Dış Kabuğu oluştur."""
+    bl_idname = "object.easymold_build_silicone_mother_mold"
+    bl_label = "Silikon + Mother Mold Oluştur"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import hybrid_workflow_engine as hwe, auto_mold_orchestrator as amo
+        props = getattr(context.scene, "easymold_props", None)
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+        res = hwe.build_silicone_master_and_mother_mold(src, props, context=context)
+        if props is not None and hasattr(props, "wizard_qa_summary"):
+            props.wizard_qa_summary = res.get("summary_tr", "")
+        level = 'INFO' if res.get("ok") else 'WARNING'
+        self.report({level}, res.get("summary_tr", "Silikon + Mother Mold oluşturuldu."))
         return {'FINISHED'}
 
 
@@ -2592,6 +2822,13 @@ classes = (
     EASYMOLD_OT_set_view_mode,
     EASYMOLD_OT_export_assembly_guide,
     EASYMOLD_OT_optimize_min_demoldable,
+    EASYMOLD_OT_generate_adaptive_regional,
+    EASYMOLD_OT_paint_anatomical_regions,
+    EASYMOLD_OT_generate_regional_freeform_mold,
+    EASYMOLD_OT_freeform_cut_selected_piece,
+    EASYMOLD_OT_draft_prototype_test,
+    EASYMOLD_OT_hybrid_compare_workflows,
+    EASYMOLD_OT_build_silicone_mother_mold,
     EASYMOLD_OT_merge_selected_pieces,
     EASYMOLD_OT_wizard_print_layout,
     EASYMOLD_OT_wizard_animation,

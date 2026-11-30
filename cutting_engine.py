@@ -206,14 +206,17 @@ def cut_block_by_planes(block_obj, planes, coll, prefix="Mold", far=500.0):
     for p_idx, spec in enumerate(planes):
         origin = spec.origin
         normal = spec.normal.normalized()
-        half_mesh = _halfspace_for_plane(f"CutHalf_{p_idx}", origin, normal, safe_far)
+        # v7.0.0: Use symmetric INTERSECT with +normal and -normal halfspaces instead of MANIFOLD DIFFERENCE
+        # (fixes Blender 5.3 MANIFOLD DIFFERENCE coplanar-vertex drum-skin cap bug on curved cavities like spheres!).
+        half_mesh_pos = _halfspace_for_plane(f"CutHalfPos_{p_idx}", origin, normal, safe_far)
+        half_mesh_neg = _halfspace_for_plane(f"CutHalfNeg_{p_idx}", origin, -normal, safe_far)
         next_pieces = []
         for obj, normals in pieces:
             p_aabb = _mesh_world_aabb(obj)
             minus = bpy.data.objects.new(obj.name, obj.data.copy())
             coll.objects.link(minus)
-            _bool_with_mesh(obj, half_mesh.copy(), 'INTERSECT', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, True))
-            _bool_with_mesh(minus, half_mesh.copy(), 'DIFFERENCE', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, False))
+            _bool_with_mesh(obj, half_mesh_pos.copy(), 'INTERSECT', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, True))
+            _bool_with_mesh(minus, half_mesh_neg.copy(), 'INTERSECT', coll, orig_aabb=p_aabb, plane_spec=(origin, normal, False))
             for part, side_n in ((obj, -normal), (minus, normal)):
                 if not part.data.vertices:
                     m = part.data
@@ -229,8 +232,9 @@ def cut_block_by_planes(block_obj, planes, coll, prefix="Mold", far=500.0):
                         bpy.data.meshes.remove(m)
                     continue
                 next_pieces.append((part, normals + [side_n]))
-        if half_mesh.users == 0:
-            bpy.data.meshes.remove(half_mesh)
+        for hm in (half_mesh_pos, half_mesh_neg):
+            if hm.users == 0:
+                bpy.data.meshes.remove(hm)
         pieces = next_pieces
 
     # Name, style, and mark printable

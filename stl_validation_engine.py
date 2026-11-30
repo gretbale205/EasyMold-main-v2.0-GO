@@ -233,11 +233,13 @@ def validate_mesh_integrity(part: Any, settings: Any = None) -> MeshIntegrityRep
 
         self_ix_pairs = 0
         self_ix_limit_hit = False
+        self_ix_error = ""
         if check_self_ix:
             try:
                 self_ix_pairs, self_ix_limit_hit = _check_self_intersections(bm, max_pairs=max_pairs)
-            except Exception:
-                self_ix_pairs = 0
+            except Exception as exc:
+                self_ix_pairs = -1
+                self_ix_error = str(exc)
 
         if not math.isfinite(vol):
             return MeshIntegrityReport(
@@ -271,7 +273,11 @@ def validate_mesh_integrity(part: Any, settings: Any = None) -> MeshIntegrityRep
             reasons.append(f"{part.name}: pozitif olmayan hacim ({vol:.4f} mm^3)")
 
         if check_self_ix:
-            if self_ix_limit_hit:
+            if self_ix_error:
+                if status == PASS:
+                    status = WARNING
+                reasons.append(f"{part.name}: SELF_INTERSECTION_INCONCLUSIVE ({self_ix_error})")
+            elif self_ix_limit_hit:
                 if status == PASS:
                     status = WARNING
                 reasons.append(f"SELF_INTERSECTION_LIMIT: >{max_pairs} kesişen çift sınırı aşıldı")

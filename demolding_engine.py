@@ -16,6 +16,7 @@ Key engineering rules enforced:
    produced for every FAIL/WARNING without modifying geometry.
 """
 import math
+import time
 from dataclasses import dataclass, field
 
 import bpy
@@ -26,6 +27,7 @@ from . import collision_engine as ce
 PASS = 'PASS'
 WARNING = 'WARNING'
 FAIL = 'FAIL'
+INCONCLUSIVE = 'INCONCLUSIVE'
 
 # Candidate rigid-body pull directions: 6 cardinal axes first, then 12 edge diagonals, then 8 corner diagonals.
 _CARDINAL_DIRS = [
@@ -48,7 +50,7 @@ _CORNER_DIAG_DIRS = [
 @dataclass
 class PieceDemoldResult:
     piece_name: str
-    status: str                          # PASS, WARNING, FAIL
+    status: str                          # PASS, WARNING, FAIL, INCONCLUSIVE
     pull_direction: Vector               # chosen or best-attempted unit pull vector
     travel_dist: float
     removal_order: int                   # 1..N if removable, 0 if locked
@@ -57,6 +59,8 @@ class PieceDemoldResult:
     collision_dist: float = 0.0
     collision_pct: float = 0.0
     penetration_est: float = 0.0
+    directions_tested: int = 0
+    search_confidence: str = "EXACT_CONFIRMED"  # EXACT_CONFIRMED / COARSE_TO_FINE_VERIFIED / BUDGET_BOUNDED_APPROX / INCONCLUSIVE
     detail_en: str = ""
     detail_tr: str = ""
 
@@ -90,12 +94,14 @@ class DemoldReport:
     source_name: str
     profile: str
     is_approximate: bool
-    overall_status: str                  # PASS, WARNING, FAIL
+    overall_status: str                  # PASS, WARNING, FAIL, INCONCLUSIVE
     pieces: list = field(default_factory=list)            # list[PieceDemoldResult]
     disassembly_order: list = field(default_factory=list) # list[str]
     product_extraction: ProductExtractionResult = None
     hardware_issues: list = field(default_factory=list)   # list[ce.HardwareIssue]
     suggestions: list = field(default_factory=list)       # list[FixSuggestion]
+    total_directions_tested: int = 0
+    search_confidence: str = "EXACT_CONFIRMED"
     summary_en: str = ""
     summary_tr: str = ""
 
@@ -109,6 +115,8 @@ class DemoldReport:
             'profile': self.profile,
             'is_approximate': self.is_approximate,
             'overall_status': self.overall_status,
+            'total_directions_tested': int(self.total_directions_tested),
+            'search_confidence': self.search_confidence,
             'disassembly_order': list(self.disassembly_order),
             'pieces': [
                 {
@@ -121,6 +129,8 @@ class DemoldReport:
                     'collision_point': vec(pr.collision_point),
                     'collision_dist': round(pr.collision_dist, 2),
                     'collision_pct': round(pr.collision_pct, 1),
+                    'directions_tested': int(pr.directions_tested),
+                    'search_confidence': pr.search_confidence,
                     'detail_en': pr.detail_en,
                     'detail_tr': pr.detail_tr,
                 }
@@ -189,22 +199,8 @@ def profile_tolerances(props):
 
 
 def _assembled_collider(obj, name=None):
-    """Build a MeshCollider at the piece's closed/assembled world position (undoing explode shift in memory)."""
-    col = ce.MeshCollider(obj, name=name)
-    shift = obj.get("easymold_explode_shift")
-    if shift is not None and len(shift) == 3 and any(abs(c) > 1e-6 for c in shift):
-        s = Vector(shift)
-        import numpy as np
-        from mathutils.bvhtree import BVHTree
-        s_np = np.array((s.x, s.y, s.z), dtype=np.float64)
-        col.co = col.co - s_np
-        col.sample_co = col.sample_co - s_np
-        col.bmin = col.bmin - s
-        col.bmax = col.bmax - s
-        col.center = col.center - s
-        if len(col.tris_list):
-            col.bvh = BVHTree.FromPolygons(col.co.tolist(), col.tris_list)
-    return col
+    """Build a MeshCollider at the piece's closed/assembled world position (true_matrix_world undoes explode shift)."""
+    return ce.MeshCollider(obj, name=name)
 
 
 def _fibonacci_sphere_dirs(n: int = 36) -> list:
@@ -223,7 +219,14 @@ _FIB_SPHERE_DIRS = _fibonacci_sphere_dirs(36)
 
 
 def _candidate_directions(piece_col: ce.MeshCollider, master_col: ce.MeshCollider):
-    """Ordered 52+ candidate rigid-body pull directions (cardinal + diagonals + Fibonacci sphere, v3.9.0)."""
+    """Ordered candidate rigid-body pull directions (stored hint + cardinal + diagonals + Fibonacci sphere)."""
+    hint = []
+    if getattr(piece_col, "obj", None) is not None:
+        pd = piece_col.obj.get("easymold_pull_dir")
+        if pd is not None and len(pd) == 3:
+            hv = Vector((float(pd[0]), float(pd[1]), float(pd[2])))
+            if hv.length > 1e-4:
+                hint.append(hv.normalized())
     out = (piece_col.center - master_col.center)
     if out.length > 1e-4:
         out_n = out.normalized()
@@ -231,9 +234,9 @@ def _candidate_directions(piece_col: ce.MeshCollider, master_col: ce.MeshCollide
         diag1 = sorted(_EDGE_DIAG_DIRS, key=lambda d: -d.dot(out_n))
         diag2 = sorted(_CORNER_DIAG_DIRS, key=lambda d: -d.dot(out_n))
         fib = sorted(_FIB_SPHERE_DIRS, key=lambda d: -d.dot(out_n))
-        raw = [out_n] + card + diag1[:8] + diag2[:4] + fib
+        raw = hint + [out_n] + card + diag1[:6] + diag2[:4] + fib[:16]
     else:
-        raw = list(_CARDINAL_DIRS) + list(_EDGE_DIAG_DIRS) + list(_FIB_SPHERE_DIRS)
+        raw = hint + list(_CARDINAL_DIRS) + list(_EDGE_DIAG_DIRS[:6]) + list(_FIB_SPHERE_DIRS[:16])
     # Deduplicate within ~6 degrees while preserving priority order (fast early exit on clean molds)
     dirs = []
     for d in raw:
@@ -250,56 +253,111 @@ def _dir_label(d: Vector):
     return "".join(parts) or "+Z"
 
 
+def _local_refinement_directions(seed_dir: Vector, existing: list) -> list:
+    """v6.3.0: Generate fine cone perturbations (±12° and ±24°) around a promising coarse direction."""
+    n = seed_dir.normalized()
+    ref = Vector((1.0, 0.0, 0.0)) if abs(n.x) < 0.8 else Vector((0.0, 1.0, 0.0))
+    u = n.cross(ref).normalized()
+    v = n.cross(u).normalized()
+    refined = []
+    for deg, n_ring in ((12.0, 6), (24.0, 6)):
+        ang = math.radians(deg)
+        ca, sa = math.cos(ang), math.sin(ang)
+        for k in range(n_ring):
+            phi = (2.0 * math.pi * k) / float(n_ring)
+            cand = (n * ca + (u * math.cos(phi) + v * math.sin(phi)) * sa).normalized()
+            if not any(cand.dot(e) > 0.996 for e in existing) and not any(cand.dot(e) > 0.996 for e in refined):
+                refined.append(cand)
+    return refined
+
+
 def _evaluate_piece_pull(piece_col: ce.MeshCollider, master_col: ce.MeshCollider,
                          other_cols: list, directions: list, travel: float,
-                         tol: ce.ProfileTolerance):
-    """Test candidate single rigid-body pull directions for `piece_col`.
+                         tol: ce.ProfileTolerance,
+                         *, max_piece_seconds: float = 2.0,
+                         return_meta: bool = False):
+    """v6.3.0 / v7.0.0: Coarse-to-Fine Budgeted Direction Search for single rigid-body pull.
 
-    Returns (best_status, best_dir, worst_collision_result).
+    Stage 1 (Coarse): Evaluates prioritized cardinal/diagonal/Fibonacci directions under time budget.
+    Stage 2 (Fine): If coarse search did not achieve a clean PASS, refines locally (±12°/±24°)
+    around the most promising coarse directions within remaining time budget!
+    Returns (status, dir, res) or (status, dir, res, dirs_tested, confidence) when `return_meta=True`.
     """
     best = None  # (rank, status, d, res)  rank: 0=PASS, 1=WARNING, 2=FAIL
+    t0 = time.perf_counter()
+    tested_dirs: list = []
+    budget_hit = False
 
-    for d_idx, d in enumerate(directions):
-        # 1. Must clear the product (master)
+    def _test_one(d: Vector):
+        nonlocal best
+        tested_dirs.append(d)
         res_m = ce.check_swept_path(piece_col, master_col, d, travel, tol)
         if res_m.state == ce.COLLISION:
             cand = (2, FAIL, d, res_m)
             if best is None or (cand[0] == best[0] and res_m.collision_dist > best[3].collision_dist):
                 best = cand
-            continue
+            return None
 
-        # 2. Must clear all other remaining mold pieces
         worst_other = res_m
-        blocked = False
         for other in other_cols:
+            if not piece_col.swept_aabb_overlaps(other, d, travel, pad=tol.safe_clearance):
+                continue
             res_o = ce.check_swept_path(piece_col, other, d, travel, tol)
             if res_o.state == ce.COLLISION:
-                blocked = True
                 cand = (2, FAIL, d, res_o)
                 if best is None or (cand[0] == best[0] and res_o.collision_dist > best[3].collision_dist):
                     best = cand
-                break
+                return None
             if res_o.state == ce.CONTACT and worst_other.state == ce.SAFE:
                 worst_other = res_o
 
-        if blocked:
-            continue
-
         if worst_other.state == ce.SAFE and not tol.is_approximate:
-            # Immediate clean rigid PASS on highest-priority direction!
-            return PASS, d, worst_other
+            return (PASS, d, worst_other)
 
-        # CONTACT or approximate silicone stretch -> WARNING
         cand = (1, WARNING, d, worst_other)
         if best is None or cand[0] < best[0]:
             best = cand
-            if d_idx < 6 and worst_other.state == ce.SAFE:
-                # Approximate silicone SAFE on cardinal axis is as good as it gets
-                return WARNING, d, worst_other
+            if len(tested_dirs) <= 6 and worst_other.state == ce.SAFE:
+                return (WARNING, d, worst_other)
+        return None
+
+    # Stage 1: Coarse sphere scan (time-budgeted — replaces arbitrary max_dirs=14 cutoff!)
+    coarse_budget_s = max(0.35, float(max_piece_seconds) * 0.65)
+    for d_idx, d in enumerate(directions):
+        if d_idx >= 12 and (time.perf_counter() - t0) > coarse_budget_s:
+            budget_hit = True
+            break
+        hit = _test_one(d)
+        if hit is not None:
+            conf = "EXACT_CONFIRMED" if not tol.is_approximate else "APPROXIMATE_FLEX"
+            return (*hit, len(tested_dirs), conf) if return_meta else hit
+        if best is not None and best[0] == 1 and d_idx >= 11:
+            conf = "COARSE_TO_FINE_VERIFIED" if not tol.is_approximate else "APPROXIMATE_FLEX"
+            return (best[1], best[2], best[3], len(tested_dirs), conf) if return_meta else (best[1], best[2], best[3])
+
+    # Stage 2: Fine local cone refinement around best coarse candidate (if budget allows)
+    if best is not None and best[0] >= 1 and (time.perf_counter() - t0) < float(max_piece_seconds):
+        fine_dirs = _local_refinement_directions(best[2], tested_dirs)
+        for fd in fine_dirs:
+            if (time.perf_counter() - t0) > float(max_piece_seconds):
+                budget_hit = True
+                break
+            hit = _test_one(fd)
+            if hit is not None:
+                conf = "COARSE_TO_FINE_VERIFIED" if not tol.is_approximate else "APPROXIMATE_FLEX"
+                return (*hit, len(tested_dirs), conf) if return_meta else hit
 
     if best is None:
-        return FAIL, directions[0], ce.CollisionResult(ce.COLLISION, master_col.name, travel_dist=travel)
-    return best[1], best[2], best[3]
+        out_res = ce.CollisionResult(ce.COLLISION, master_col.name, travel_dist=travel)
+        out = (INCONCLUSIVE if budget_hit else FAIL, directions[0], out_res)
+        return (*out, len(tested_dirs), "INCONCLUSIVE" if budget_hit else "COARSE_TO_FINE_VERIFIED") if return_meta else out
+
+    if best[0] == 2 and budget_hit and len(tested_dirs) < 16:
+        # Honest reporting: budget stopped before exploring enough directions -> mark confidence BUDGET_BOUNDED_APPROX
+        conf = "BUDGET_BOUNDED_APPROX"
+    else:
+        conf = "COARSE_TO_FINE_VERIFIED" if not tol.is_approximate else "APPROXIMATE_FLEX"
+    return (best[1], best[2], best[3], len(tested_dirs), conf) if return_meta else (best[1], best[2], best[3])
 
 
 def _simulate_product_extraction(master_col: ce.MeshCollider, remaining_cols: list,
@@ -462,36 +520,42 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
     piece_cols = [_assembled_collider(o) for o in printable_objs]
     travel = max(max(master_col.size), max((max(c.size) for c in piece_cols), default=10.0)) + 8.0
 
-    # Iterative disassembly sequence solver (rigid body per piece)
+    # Iterative disassembly sequence solver (rigid body per piece, coarse-to-fine budgeted)
     remaining = list(piece_cols)
     removed_order = []
     piece_results = []
+    total_dirs_tested = 0
+    per_piece_sec = 0.8 if len(piece_cols) > 35 else 2.2
 
     while remaining:
-        picked = None  # (status_rank, idx, status, pull_dir, res)
+        picked = None  # (status_rank, idx, status, pull_dir, res, d_cnt, conf)
         for idx, pcol in enumerate(remaining):
             others = [o for j, o in enumerate(remaining) if j != idx]
             dirs = _candidate_directions(pcol, master_col)
-            st, d, res = _evaluate_piece_pull(pcol, master_col, others, dirs, travel, piece_tol)
-            if st != FAIL:
+            st, d, res, d_cnt, conf = _evaluate_piece_pull(
+                pcol, master_col, others, dirs, travel, piece_tol,
+                max_piece_seconds=per_piece_sec, return_meta=True,
+            )
+            total_dirs_tested += d_cnt
+            if st not in (FAIL, INCONCLUSIVE):
                 rank = 0 if st == PASS else 1
                 if picked is None or rank < picked[0]:
-                    picked = (rank, idx, st, d, res)
+                    picked = (rank, idx, st, d, res, d_cnt, conf)
                     if rank == 0:
                         break
         if picked is None:
             break
-        _rank, idx, st, d, res = picked
+        _rank, idx, st, d, res, d_cnt, conf = picked
         pcol = remaining.pop(idx)
         order_num = len(removed_order) + 1
         removed_order.append(pcol.name)
         dl = _dir_label(d)
         if st == PASS:
-            en = f"Step {order_num}: pulls cleanly along {dl} ({travel:.0f} mm)"
-            tr = f"Adım {order_num}: {dl} yönünde ({travel:.0f} mm) güvenle ayrılır"
+            en = f"Step {order_num}: pulls cleanly along {dl} ({travel:.0f} mm, {d_cnt} dirs, {conf})"
+            tr = f"Adım {order_num}: {dl} yönünde ({travel:.0f} mm, {d_cnt} yön) güvenle ayrılır"
         else:
-            en = f"Step {order_num}: pulls along {dl} with warning ({res.detail})"
-            tr = f"Adım {order_num}: {dl} yönünde uyarıyla ayrılır ({res.detail})"
+            en = f"Step {order_num}: pulls along {dl} with warning ({res.detail}, {d_cnt} dirs)"
+            tr = f"Adım {order_num}: {dl} yönünde uyarıyla ayrılır ({res.detail}, {d_cnt} yön)"
         piece_results.append(PieceDemoldResult(
             piece_name=pcol.name,
             status=st,
@@ -503,19 +567,26 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
             collision_dist=res.collision_dist,
             collision_pct=res.progress_pct,
             penetration_est=res.penetration_est,
+            directions_tested=d_cnt,
+            search_confidence=conf,
             detail_en=en,
             detail_tr=tr,
         ))
 
-    # Any piece still in `remaining` is LOCKED (FAIL)
+    # Any piece still in `remaining` is LOCKED (FAIL or INCONCLUSIVE)
     for pcol in remaining:
         others = [o for o in remaining if o is not pcol]
         dirs = _candidate_directions(pcol, master_col)
-        st, d, res = _evaluate_piece_pull(pcol, master_col, others, dirs, travel, piece_tol)
+        st, d, res, d_cnt, conf = _evaluate_piece_pull(
+            pcol, master_col, others, dirs, travel, piece_tol,
+            max_piece_seconds=per_piece_sec, return_meta=True,
+        )
+        total_dirs_tested += d_cnt
         dl = _dir_label(d)
+        final_st = INCONCLUSIVE if st == INCONCLUSIVE else FAIL
         piece_results.append(PieceDemoldResult(
             piece_name=pcol.name,
-            status=FAIL,
+            status=final_st,
             pull_direction=d,
             travel_dist=travel,
             removal_order=0,
@@ -524,8 +595,10 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
             collision_dist=res.collision_dist,
             collision_pct=res.progress_pct,
             penetration_est=res.penetration_est,
-            detail_en=f"LOCKED along {dl}: collides with '{res.partner_name}' at {res.collision_dist:.1f} mm ({res.progress_pct:.0f}%)",
-            detail_tr=f"KİLİTLİ ({dl}): '{res.partner_name}' ile {res.collision_dist:.1f} mm'de (%{res.progress_pct:.0f}) çarpışıyor",
+            directions_tested=d_cnt,
+            search_confidence=conf,
+            detail_en=f"LOCKED along {dl} ({d_cnt} dirs, {conf}): collides with '{res.partner_name}' at {res.collision_dist:.1f} mm ({res.progress_pct:.0f}%)",
+            detail_tr=f"KİLİTLİ ({dl}, {d_cnt} yön): '{res.partner_name}' ile {res.collision_dist:.1f} mm'de (%{res.progress_pct:.0f}) çarpışıyor",
         ))
 
     # Separate product extraction simulation!
@@ -535,10 +608,12 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
     hw_issues = list(hardware_issues or [])
     suggestions = _generate_suggestions(piece_results, prod_res, prof_id, master_col)
 
-    # Strict overall status: NEVER return PASS if anything failed or is approximate!
+    # Strict overall status: NEVER return PASS if anything failed, is inconclusive, or is approximate!
     has_fail = (any(pr.status == FAIL for pr in piece_results)
                 or prod_res.status == FAIL
                 or any(h.severity == FAIL for h in hw_issues))
+    has_inc = (any(pr.status == INCONCLUSIVE for pr in piece_results)
+               or prod_res.status == INCONCLUSIVE)
     has_warn = (any(pr.status == WARNING for pr in piece_results)
                 or prod_res.status == WARNING
                 or any(h.severity == WARNING for h in hw_issues)
@@ -546,18 +621,32 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
 
     if has_fail:
         overall = FAIL
+    elif has_inc:
+        overall = INCONCLUSIVE
     elif has_warn:
         overall = WARNING
     else:
         overall = PASS
 
+    confs = [pr.search_confidence for pr in piece_results]
+    if "INCONCLUSIVE" in confs:
+        overall_conf = "INCONCLUSIVE"
+    elif "BUDGET_BOUNDED_APPROX" in confs:
+        overall_conf = "BUDGET_BOUNDED_APPROX"
+    elif "APPROXIMATE_FLEX" in confs:
+        overall_conf = "APPROXIMATE_FLEX"
+    elif "COARSE_TO_FINE_VERIFIED" in confs:
+        overall_conf = "COARSE_TO_FINE_VERIFIED"
+    else:
+        overall_conf = "EXACT_CONFIRMED"
+
     n_ok = sum(1 for pr in piece_results if pr.status == PASS)
     n_warn = sum(1 for pr in piece_results if pr.status == WARNING)
-    n_fail = sum(1 for pr in piece_results if pr.status == FAIL)
+    n_fail = sum(1 for pr in piece_results if pr.status in (FAIL, INCONCLUSIVE))
 
-    summary_en = (f"{overall}: {n_ok} PASS, {n_warn} WARN, {n_fail} FAIL | "
+    summary_en = (f"{overall}: {n_ok} PASS, {n_warn} WARN, {n_fail} FAIL ({total_dirs_tested} dirs, {overall_conf}) | "
                   f"Product extraction: {prod_res.status}")
-    summary_tr = (f"{overall}: {n_ok} GEÇTİ, {n_warn} UYARI, {n_fail} BAŞARISIZ | "
+    summary_tr = (f"{overall}: {n_ok} GEÇTİ, {n_warn} UYARI, {n_fail} BAŞARISIZ ({total_dirs_tested} yön, {overall_conf}) | "
                   f"Ürün çıkarma: {prod_res.status}")
 
     report = DemoldReport(
@@ -570,6 +659,8 @@ def run_demold_simulation(source, props, result_coll=None, hardware_issues=None)
         product_extraction=prod_res,
         hardware_issues=hw_issues,
         suggestions=suggestions,
+        total_directions_tested=total_dirs_tested,
+        search_confidence=overall_conf,
         summary_en=summary_en,
         summary_tr=summary_tr,
     )
