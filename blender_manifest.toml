@@ -1,16 +1,20 @@
 schema_version = "1.0.0"
 
 id = "easymold"
-version = "7.0.0"
+version = "7.2.0"
 name = "EasyMold"
-tagline = "Molds for 3D printing: direct molds and silicone mother molds"
+tagline = "Direct multi-part C++ manifold & silicone molds for 3D printing"
 maintainer = "Eddy Moncada Garcia <eddymoncadagarcia@gmail.com>"
 type = "add-on"
 website = "https://github.com/M1STERS/EasyMold"
 tags = ["Modeling"]
 
-# Tested on Blender 5.3. The shell mold uses the SDF grid Geometry Nodes (Mesh to SDF Grid / Grid to Mesh).
+# Tested on Blender 5.3. Native C++ manifold3d wheel bundled for Windows x64 (graceful fallback elsewhere).
 blender_version_min = "5.3.0"
+platforms = ["windows-x64"]
+wheels = [
+    "./wheels/manifold3d-3.5.5-cp313-cp313-win_amd64.whl",
+]
 
 license = ["SPDX:GPL-3.0-or-later"]
 copyright = ["2026 Eddy Moncada Garcia"]

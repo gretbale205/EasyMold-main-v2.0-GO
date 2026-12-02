@@ -90,6 +90,7 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
             tot_xyz = int(props.draft_parts_x) * int(props.draft_parts_y) * int(props.draft_parts_z)
             pbox.label(text=f"Izgara: {props.draft_parts_x}×{props.draft_parts_y}×{props.draft_parts_z} = {tot_xyz} parça", icon='MESH_GRID')
         pbox.prop(props, "pin_shape", text="Pim Şekli")
+        pbox.prop(props, "margin", text="Duvar Kalınlığı (mm)")
         # Stage 21: Fastener/Vent Diameters + Sealing + Exterior Assembly Marks in Easy Mode!
         r_dia = pbox.row(align=True)
         r_dia.prop(props, "bolt_diameter", text="Cıvata Ø")
@@ -187,6 +188,9 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_v6 = b_opt.row(align=True)
         r_v6.operator("object.easymold_draft_prototype_test", text="Taslak Test (G1–G7)", icon='VIEWZOOM')
         r_v6.operator("object.easymold_hybrid_compare_workflows", text="Hibrit 3-Yöntem", icon='PRESET')
+        r_v71 = b_opt.row(align=True)
+        r_v71.operator("object.easymold_plan_parting_candidates", text="Kesim Planla (v7.1)", icon='MOD_DECIM')
+        r_v71.operator("object.easymold_export_failure_diagnostics", text="Hata Tanı JSON", icon='FILE_TEXT')
         b_opt.operator("object.easymold_build_silicone_mother_mold", text="Silikon + Mother Mold Kabuğu Oluştur", icon='MOD_SOLIDIFY')
         r_jn = b_opt.row(align=True)
         r_jn.prop(props, "merge_joint_mode", text="")
@@ -200,14 +204,24 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r3.scale_y = 1.25
         r3.operator("object.easymold_wizard_export", text="Dışa Aktar", icon='EXPORT')
 
-        # Compact Status & Short Advice Indicator
+        # Compact Status, Copyable Detailed Test Report & Targeted Auto-Fix (v7.2.0)
         short_st = getattr(scene, "easymold_wizard_short_status", "")
         short_adv = getattr(scene, "easymold_wizard_short_advice", "")
+        qa_detail_txt = getattr(scene, "easymold_qa_detailed_report_text", "")
         if short_st:
             sbox = layout.box()
             sbox.alert = ("FAIL" in short_st or "Hata" in short_st or "ENGELLENDİ" in short_st)
-            _wrap_label(sbox, short_st[:160], icon='ERROR' if sbox.alert else 'INFO', width=36)
-        # v7.0.0: Display compared adaptive candidates & alternatives when available
+            _wrap_label(sbox, short_st[:240], icon='ERROR' if sbox.alert else 'INFO', width=36)
+            # 1-Click Copy & Save TXT for Test Et / QA error text!
+            r_cpy = sbox.row(align=True)
+            r_cpy.operator("object.easymold_copy_qa_report", text="Raporu Kopyala", icon='COPYDOWN')
+            r_cpy.operator("object.easymold_save_qa_report_txt", text="TXT Kaydet", icon='FILE_TEXT')
+            if sbox.alert:
+                r_af = sbox.row(align=True)
+                r_af.scale_y = 1.15
+                r_af.operator("object.easymold_autofix_locked_parts", text="Sorunlu Parçayı Otomatik Düzelt", icon='MODIFIER')
+                r_af.operator("object.easymold_restore_mold_version", text="Geri Al", icon='LOOP_BACK')
+        # v7.0.0 / v7.2.0: Display compared adaptive candidates & alternatives when available
         cand_raw = scene.get("easymold_adaptive_candidates_json", "")
         if cand_raw:
             try:
@@ -218,13 +232,13 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
                     cbox.label(text=f"Kıyaslanan Adaylar ({len(cdata.get('candidates', []))}):", icon='PRESET')
                     for a in alts[:2]:
                         st_lbl = "PASS" if a.get("production_ready") else ("ALT" if a.get("recommended_operator") else "FAIL")
-                        pcs_lbl = f"{a.get('piece_count')}p" if a.get("piece_count") else "Silikon"
+                        pcs_lbl = f"{a.get('piece_count')}p" if a.get("piece_count") else "Otomatik"
                         _wrap_label(cbox, f"[{st_lbl}] {a.get('title_tr', a.get('strategy_id', ''))[:42]} ({pcs_lbl})", width=36)
             except Exception:
                 pass
         if short_adv:
             abox = layout.box()
-            _wrap_label(abox, f"Öneri: {short_adv[:120]}", icon='LIGHT', width=36)
+            _wrap_label(abox, f"Öneri: {short_adv[:200]}", icon='LIGHT', width=36)
             rec_act = getattr(scene, "easymold_wizard_rec_action", "")
             if rec_act:
                 r_rec = abox.row(align=True)

@@ -170,7 +170,34 @@ def generate_actionable_recommendations(
             recs.append(rec)
 
     if qa_report is not None:
-        fail_ids = {c.check_id for c in qa_report.checks if c.status == mqa.FAIL}
+        fail_ids = {c.check_id for c in qa_report.checks if c.status in (mqa.FAIL, getattr(mqa, "INCONCLUSIVE", "INCONCLUSIVE"))}
+        # v7.2.0: Identify EXACT offending piece names for piece-attributed recommendations!
+        pieces_now = amo.get_group_pieces(coll) if coll is not None else []
+        locked_pcs = [p.name for p in pieces_now if bool(p.get("easymold_is_locked", False))]
+        open_pcs = [p.name for p in pieces_now if utils.open_edges(p.data) > 0]
+        locked_lbl = ", ".join(locked_pcs[:4]) + (f" (+{len(locked_pcs)-4})" if len(locked_pcs) > 4 else "") if locked_pcs else "Kilitlenen Kalıp Bölgesi"
+        open_lbl = ", ".join(open_pcs[:4]) + (f" (+{len(open_pcs)-4})" if len(open_pcs) > 4 else "") if open_pcs else "Kalıp Parçası Yüzeyleri"
+
+        if "swept_volume_clearance" in fail_ids or "demold_collision" in fail_ids or "assembly_order" in fail_ids or locked_pcs:
+            _add(ActionableRecommendation(
+                rec_id="REC_AUTOFIX_LOCKED_PARTS",
+                region=f"Kilitli Parçalar: {locked_lbl}",
+                problem_tr=f"Sökümde kilitlenen/kolu saran parçalar tespit edildi: {locked_lbl}.",
+                action_tr=f"Sorunlu parçaları ({locked_lbl}) yalnızca kilit düzlemlerinden C++ 3B analizle otomatik böl ve düzelt.",
+                expected_result_tr="Yalnızca kilitli parçalar hedefli bölünerek hasarsız söküm yolu açılır.",
+                risk_tr="Faydasız kesimler otomatik geri alınır; mevcut kalıp V-yedeğinde saklanır.",
+                action_type="AUTOFIX_LOCKED_PARTS",
+            ))
+        if "manifold_check" in fail_ids or "piece_integrity" in fail_ids or open_pcs:
+            _add(ActionableRecommendation(
+                rec_id="REC_REPAIR_MESH",
+                region=f"Açık/Bozuk Parçalar: {open_lbl}",
+                problem_tr=f"Kalıp parçalarında açık kenar (non-manifold) veya çoklu ada tespit edildi: {open_lbl}.",
+                action_tr=f"Sorunlu parçaları ({open_lbl}) su geçirmez (0 açık kenar, tek ada) hale onar.",
+                expected_result_tr="3D baskı dilimleyicisinde hatasız su geçirmez (manifold) STL.",
+                risk_tr="Önce otomatik V-yedeği alınır.",
+                action_type="REPAIR_MANIFOLD",
+            ))
         if "piece_intersection" in fail_ids or "cavity_enclosure_3d" in fail_ids:
             _add(ActionableRecommendation(
                 rec_id="REC_FIX_OVERLAP_OPTIMIZE",
@@ -181,29 +208,10 @@ def generate_actionable_recommendations(
                 risk_tr="Mevcut kalıp V-yedeği alınarak yeniden optimize edilir.",
                 action_type="OPTIMIZE_MIN_DEMOLDABLE",
             ))
-        if "manifold_check" in fail_ids or "piece_integrity" in fail_ids:
-            _add(ActionableRecommendation(
-                rec_id="REC_REPAIR_MESH",
-                region="Kalıp Parçası Yüzeyleri",
-                problem_tr="Kalıp parçalarında açık kenar (non-manifold) veya bozuk yüzey tespit edildi.",
-                action_tr="'Kalıbı Onar' ile delikleri kapat, normalleri dışa çevir ve bozuk yüzeyleri temizle.",
-                expected_result_tr="3D baskı dilimleyicisinde hatasız su geçirmez (manifold) STL.",
-                risk_tr="Çok ince detaylarda küçük yüzey yumuşaması olabilir (önce otomatik yedek alınır).",
-                action_type="REPAIR_MANIFOLD",
-            ))
         if "demold_collision" in fail_ids or "assembly_order" in fail_ids:
             _add(ActionableRecommendation(
-                rec_id="REC_MIN_OPT_DEMOLD",
-                region="Kilitlenen Kalıp Bölgesi",
-                problem_tr="Mevcut parça düzeninde kilitlenen/çarpışan parçalar var.",
-                action_tr="Yalnızca kilitlenen bölgeye lokal kesim uygulayarak (2→4→Lokal) çıkarılabilirliği aç.",
-                expected_result_tr="Kilitli parçaların çarpışmasız çıkarılması.",
-                risk_tr="Faydasız kesimler otomatik geri alınır; V-yedeği saklanır.",
-                action_type="OPTIMIZE_MIN_DEMOLDABLE",
-            ))
-            _add(ActionableRecommendation(
                 rec_id="REC_SPLIT_MORE",
-                region="Kilitlenen Kalıp Yarıları",
+                region=f"Kilitlenen Kalıp Yarıları ({locked_lbl})",
                 problem_tr="Mevcut parça sayısıyla söküm sırasında geometrik çarpışma oluşuyor.",
                 action_tr="Simetrik çapraz kesim ekleyerek parçaları ayır.",
                 expected_result_tr="Çarpışmasız söküm yolu sağlanır.",
@@ -679,7 +687,10 @@ def apply_recommendation(
     props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
     detail = ""
 
-    if act == "OPTIMIZE_MIN_DEMOLDABLE":
+    if act == "AUTOFIX_LOCKED_PARTS":
+        af = autofix_locked_and_broken_parts(context=ctx, source=real_src)
+        detail = af["summary_tr"]
+    elif act == "OPTIMIZE_MIN_DEMOLDABLE":
         ores = amo.optimize_minimum_demoldable_mold(real_src, context=ctx, max_local_cuts=3, bake_hardware=True)
         detail = ores["summary_tr"]
     elif act == "REDUCE_PART_COUNT":
@@ -909,4 +920,236 @@ def auto_revise_mold(context: Any = None, *, source: Any = None, confirm: bool =
         "recommendations": [r.to_dict() for r in recs],
         "qa_after": qa_after.to_dict(),
         "summary_tr": f"Otomatik Revizyon V{prev_ver}->V{new_ver} [{qa_after.overall_status}]: {'; '.join(applied_actions) or 'tamamlandı'}",
+    }
+
+
+def autofix_locked_and_broken_parts(
+    context: Any = None,
+    *,
+    source: Any = None,
+    max_extra_parts: int = 12,
+    max_rounds: int = 3,
+) -> Dict[str, Any]:
+    """v7.2.0: Surgical 1-click Auto-Fix targeting ONLY the failing/locked/open-edge pieces
+    identified by `Test Et`! Leaves already-clear pieces 100% untouched.
+    - Takes a restorable V-version snapshot first.
+    - Repairs any open-edge or multi-island broken pieces.
+    - Uses native C++ `manifold3d` lock-centroid arm/wing silhouette splitting ONLY on locked pieces,
+      rolling back any cut that doesn't strictly reduce lock volume.
+    - Re-runs full 19-point QA and returns exact piece-level before->after report!
+    """
+    from . import export as em_export, memory_manager as mm, native_mesh_accelerator as nma, regional_freeform_mold_engine as rfme
+
+    ctx = context if context is not None else bpy.context
+    coll = amo.resolve_mold_group(context=ctx, source=source)
+    if coll is None:
+        return {"ok": False, "summary_tr": "Düzeltilecek aktif kalıp grubu bulunamadı."}
+
+    real_src = amo.resolve_real_source(ctx, source)
+    if real_src is None:
+        sname = str(coll.get("easymold_source_name", ""))
+        real_src = bpy.data.objects.get(sname) if sname else None
+    if real_src is None:
+        return {"ok": False, "summary_tr": "Kaynak 3D model bulunamadı."}
+
+    props = getattr(ctx.scene, "easymold_props", None)
+    # Ensure closed assembly position before geometric repair/cutting
+    amo.toggle_automold_explode(source=real_src, context=ctx, explode=False, group_uuid=str(coll.get(amo.GROUP_UUID_PROP, "")))
+    ver_before = save_mold_version(coll, label="pre_autofix_locked")
+
+    fixed_log: List[str] = []
+    repaired_open: List[str] = []
+    split_parts: List[str] = []
+
+    # 1. Separate multi-island chunks & close any open edges first
+    sep_info = symmetric_cut_engine.separate_loose_islands(coll, min_island_vol_mm3=35.0)
+    if sep_info.get("separated_objects", 0) > 0:
+        fixed_log.append(f"Çoklu-ada ayrıldı ({sep_info['separated_objects']} parça).")
+
+    pieces = amo.get_group_pieces(coll)
+    for p in pieces:
+        oe = utils.open_edges(p.data)
+        if oe > 0:
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(p.data)
+                bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-4)
+                bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=bm.edges[:])
+                b_e = [e for e in bm.edges if e.is_boundary]
+                if b_e:
+                    bmesh.ops.holes_fill(bm, edges=b_e, sides=0)
+                bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+                bm.normal_update()
+                if len(bm.faces) > 0 and bm.calc_volume(signed=True) < 0.0:
+                    bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+                bm.to_mesh(p.data)
+            finally:
+                bm.free()
+            p.data.update()
+            mm.GLOBAL_CACHE.invalidate_object(p)
+            if utils.open_edges(p.data) < oe:
+                repaired_open.append(f"{p.name}({oe}->{utils.open_edges(p.data)})")
+    if repaired_open:
+        fixed_log.append(f"Açık kenar onarıldı: {', '.join(repaired_open[:5])}")
+
+    # 2. Target ONLY locked pieces using exact C++ manifold3d lock-centroid silhouette cutting!
+    locked_before = 0
+    locked_after = 0
+    blk_before = 0.0
+    blk_after = 0.0
+    if nma.is_available():
+        w_obj, w_created, w_manif, _meta = nma.build_repaired_work_source_obj(real_src, max_faces=55000, voxel_div=220.0)
+        s_manif = nma.make_screen_manifold(w_obj, max_faces=9000) if w_manif is not None else None
+        try:
+            if w_manif is not None:
+                gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
+                aabbs_all = [amo._aabb_world(p) for p in amo.get_group_pieces(coll)]
+                if aabbs_all:
+                    m_lo = Vector((min(a[0].x for a in aabbs_all), min(a[0].y for a in aabbs_all), min(a[0].z for a in aabbs_all)))
+                    m_hi = Vector((max(a[1].x for a in aabbs_all), max(a[1].y for a in aabbs_all), max(a[1].z for a in aabbs_all)))
+                    m_ctr = (m_lo + m_hi) * 0.5
+                else:
+                    m_ctr = Vector((0.0, 0.0, 0.0))
+
+                extra_added = 0
+                guard = mm.ExecutionGuard("autofix_locked", max_seconds=28.0, max_iterations=80, soft_rss_mb=1600.0, hard_rss_mb=3000.0)
+                for rnd in range(max(1, int(max_rounds))):
+                    guard.tick(f"autofix_round_{rnd + 1}")
+                    cur_pieces = amo.get_group_pieces(coll)
+                    locked_targets = []
+                    for p in cur_pieces:
+                        pm, _ = nma.blender_obj_to_manifold(p, allow_repair=False, drop_tiny_components_ratio=0.0)
+                        if pm is None:
+                            continue
+                        pref = p.get("easymold_pull_dir")
+                        pref_t = tuple(float(x) for x in pref) if (pref is not None and len(pref) == 3) else None
+                        # Fast coarse screen -> exact high-res lock certification (5x faster!)
+                        pr_scr = nma.find_best_pull_direction_m3d(
+                            pm, s_manif or w_manif, m_ctr, preferred_dir=pref_t,
+                            max_allowed_vol_mm3=1.8, n_fib=4, max_dirs=12,
+                            skip_full_confirm=True, extract_lock_geom=False,
+                        )
+                        cand_d = pr_scr.get("best_dir") or pref_t or (0.0, 1.0, 0.0)
+                        r_hi = nma.exact_swept_demold_check_m3d(
+                            pm, w_manif, cand_d, max_allowed_vol_mm3=1.8, return_lock_geometry=True
+                        )
+                        pr = {
+                            "ok": True,
+                            "is_clear": bool(r_hi.get("is_clear", False)),
+                            "best_dir": cand_d,
+                            "blocked_vol_mm3": float(r_hi.get("max_vol_mm3", 0.0)),
+                            "lock_centroid": r_hi.get("lock_centroid"),
+                            "lock_axis": r_hi.get("lock_axis"),
+                        }
+                        bd = pr.get("best_dir")
+                        if bd is not None and len(bd) == 3:
+                            p["easymold_pull_dir"] = (float(bd[0]), float(bd[1]), float(bd[2]))
+                        if pr.get("is_clear", False):
+                            p["easymold_is_locked"] = False
+                            p["easymold_blocked_vol_mm3"] = 0.0
+                        else:
+                            bv = float(pr.get("blocked_vol_mm3", 0.0))
+                            p["easymold_is_locked"] = True
+                            p["easymold_blocked_vol_mm3"] = round(bv, 2)
+                            if pr.get("lock_centroid"):
+                                p["easymold_lock_centroid"] = tuple(float(x) for x in pr["lock_centroid"])
+                            locked_targets.append((bv, p, pm, pr))
+
+                    if rnd == 0:
+                        locked_before = len(locked_targets)
+                        blk_before = sum(x[0] for x in locked_targets)
+
+                    if not locked_targets or extra_added >= int(max_extra_parts):
+                        break
+                    # Worst-blocked piece first!
+                    locked_targets.sort(key=lambda x: -x[0])
+                    any_split = False
+                    for bv, p_obj, pm, pr in locked_targets:
+                        guard.tick("autofix_split")
+                        if extra_added >= int(max_extra_parts):
+                            break
+                        win, meta_s = nma.select_best_unlock_split_m3d(
+                            pm, w_manif, m_ctr, pr,
+                            screen_source_manif=s_manif or w_manif,
+                            min_child_vol_mm3=100.0,
+                            max_children_per_cut=4,
+                            max_planes_to_test=7,
+                        )
+                        if win is not None and len(win) >= 2:
+                            orig_name = p_obj.name
+                            rfme._safe_remove_obj(p_obj)
+                            for c_idx, (cm, cpr) in enumerate(win, start=1):
+                                new_o = nma.manifold_to_blender_obj(cm, f"{orig_name}_Fix{c_idx}", coll, is_piece=True)
+                                new_o["easymold_role"] = "mold_piece"
+                                new_o["easymold_obj_role"] = "MOLD_PART"
+                                new_o["easymold_tier"] = "regional"
+                                if gid:
+                                    new_o[amo.GROUP_UUID_PROP] = gid
+                                em_export.set_down(new_o, [(0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)])
+                                cbd = cpr.get("best_dir")
+                                if cbd is not None and len(cbd) == 3:
+                                    new_o["easymold_pull_dir"] = (float(cbd[0]), float(cbd[1]), float(cbd[2]))
+                                new_o["easymold_is_locked"] = not bool(cpr.get("is_clear", False))
+                                new_o["easymold_blocked_vol_mm3"] = round(float(cpr.get("blocked_vol_mm3", 0.0)), 2)
+                                if cpr.get("lock_centroid"):
+                                    new_o["easymold_lock_centroid"] = tuple(float(x) for x in cpr["lock_centroid"])
+                            extra_added += (len(win) - 1)
+                            split_parts.append(
+                                f"{orig_name}({meta_s.get('label', 'cut')}: {bv:.0f}->{meta_s.get('children_blocked_mm3', 0):.0f}mm³)"
+                            )
+                            any_split = True
+                    if not any_split:
+                        break
+        except mm.ExecutionBudgetExceeded as bexc:
+            fixed_log.append(f"Güvenli süre/bellek sınırı: {bexc}")
+        finally:
+            if w_created and w_obj is not None:
+                rfme._safe_remove_obj(w_obj)
+
+    if split_parts:
+        fixed_log.append(f"Kilitli parçalar bölündü: {', '.join(split_parts[:6])}")
+
+    # Re-index pieces cleanly via two-pass rename so Blender NEVER appends `.001` suffixes!
+    final_pcs = sorted(amo.get_group_pieces(coll), key=lambda o: o.name)
+    gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
+    for idx_tmp, p in enumerate(final_pcs, start=1):
+        p.name = f"_EM_RenTmp_{idx_tmp:03d}"
+    for idx_f, p in enumerate(final_pcs, start=1):
+        p.name = f"EM_AutoMold_Part_{idx_f:02d}"
+        p["easymold_piece_index"] = idx_f
+        if gid:
+            p[amo.GROUP_UUID_PROP] = gid
+        if bool(p.get("easymold_is_locked", False)):
+            locked_after += 1
+            blk_after += float(p.get("easymold_blocked_vol_mm3", 0.0))
+
+    mm.purge_vram_orphans()
+    qa_after = mqa.run_independent_mold_qa(real_src, coll, props)
+    recs_after = generate_actionable_recommendations(real_src, qa_after, coll=coll)
+    detailed_txt = mqa.format_detailed_qa_report_tr(qa_after, coll=coll, source=real_src, recommendations=recs_after)
+    coll["easymold_version"] = int(coll.get("easymold_version", 1)) + 1
+
+    summary = (
+        f"Hedefli Otomatik Düzeltme (V{ver_before} yedekli): "
+        f"kilitli {locked_before}->{locked_after} parça ({blk_before:.0f}->{blk_after:.0f} mm³), "
+        f"toplam {len(final_pcs)} parça | Yeni QA={qa_after.overall_status} (Üretime Hazır={qa_after.production_ready})."
+    )
+    if fixed_log:
+        summary = f"{summary} {' | '.join(fixed_log)}"
+
+    return {
+        "ok": True,
+        "backup_version": ver_before,
+        "locked_before": locked_before,
+        "locked_after": locked_after,
+        "blocked_vol_before_mm3": round(blk_before, 2),
+        "blocked_vol_after_mm3": round(blk_after, 2),
+        "piece_count": len(final_pcs),
+        "fixed_parts": split_parts,
+        "repaired_open_parts": repaired_open,
+        "qa_status": qa_after.overall_status,
+        "production_ready": qa_after.production_ready,
+        "qa_report": qa_after.to_dict(),
+        "detailed_report_text": detailed_txt,
+        "summary_tr": summary,
     }

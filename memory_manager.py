@@ -248,10 +248,10 @@ class GeometryBVHCache:
 
     def __init__(
         self,
-        max_bvh_entries: int = 48,
-        max_array_entries: int = 24,
-        max_bvh_bytes_mb: float = 192.0,
-        max_array_bytes_mb: float = 192.0,
+        max_bvh_entries: int = 36,
+        max_array_entries: int = 18,
+        max_bvh_bytes_mb: float = 128.0,
+        max_array_bytes_mb: float = 128.0,
     ):
         self._max_bvh = max(4, int(max_bvh_entries))
         self._max_arr = max(4, int(max_array_entries))
@@ -493,12 +493,13 @@ def get_system_memory_info() -> Dict[str, float]:
 
 def enforce_memory_budget(
     *,
-    soft_rss_mb: float = 1400.0,
-    min_avail_ram_mb: float = 1024.0,
+    soft_rss_mb: float = 1600.0,
+    min_avail_ram_mb: float = 2048.0,
     force: bool = False,
 ) -> Dict[str, Any]:
-    """v6.2.0: Automatic OOM & freeze protection — evicts BVH/proxy caches, prunes 0-user
-    orphan mesh datablocks, and forces `gc.collect()` whenever memory pressure spikes.
+    """v6.2.0 / v7.2.0 (16 GB RAM & 6 GB VRAM safe): Automatic OOM & freeze protection — evicts
+    BVH/proxy caches, prunes 0-user orphan mesh/material datablocks (freeing GPU VRAM buffers!),
+    and forces `gc.collect()` whenever memory pressure spikes.
     """
     before = get_system_memory_info()
     under_pressure = force or (
@@ -519,6 +520,12 @@ def enforce_memory_budget(
     try:
         stale = [m for m in list(bpy.data.meshes) if m.users == 0]
         orphans_removed = safe_remove_meshes(stale, run_gc=False)
+        for mat in list(bpy.data.materials):
+            if mat.users == 0 and mat.name.startswith("EM_"):
+                try:
+                    bpy.data.materials.remove(mat)
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -533,12 +540,37 @@ def enforce_memory_budget(
     }
 
 
+def apply_safe_cpu_limits(max_threads: Optional[int] = None) -> int:
+    """Cap native C++/BLAS/TBB/OpenMP thread pools to prevent sustained 100% all-core
+    CPU thermal/Vcore saturation (WHEA stability protection on consumer/workstation PCs).
+    """
+    n_cpu = os.cpu_count() or 4
+    cap = int(max_threads) if (max_threads is not None and int(max_threads) >= 1) else min(4, max(2, n_cpu // 2))
+    cap_s = str(cap)
+    for var in ("TBB_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ.setdefault(var, cap_s)
+    return cap
+
+
+def purge_vram_orphans() -> int:
+    """Lightweight GPU VRAM hygiene: immediately remove 0-user temporary mesh datablocks
+    so Blender 5.3 never accumulates stale GPU vertex/index buffers on 6 GB VRAM cards.
+    """
+    removed = 0
+    try:
+        stale = [m for m in list(bpy.data.meshes) if m.users == 0]
+        removed = safe_remove_meshes(stale, run_gc=False)
+    except Exception:
+        pass
+    return removed
+
+
 class ExecutionBudgetExceeded(RuntimeError):
     """Raised cleanly by `ExecutionGuard` when time, iteration, or hard RAM limit is hit."""
 
 
 class ExecutionGuard:
-    """v6.2.0: Hard circuit-breaker preventing infinite loops, UI freezes, and OOM crashes."""
+    """v6.2.0 / v7.2.0: Hard circuit-breaker tuned for 16 GB RAM / 6 GB VRAM workstations."""
 
     def __init__(
         self,
@@ -546,8 +578,8 @@ class ExecutionGuard:
         *,
         max_seconds: float = 120.0,
         max_iterations: int = 200,
-        soft_rss_mb: float = 1400.0,
-        hard_rss_mb: float = 2800.0,
+        soft_rss_mb: float = 1600.0,
+        hard_rss_mb: float = 3000.0,
     ):
         self.label = label
         self.max_seconds = float(max_seconds)
@@ -569,6 +601,9 @@ class ExecutionGuard:
             raise ExecutionBudgetExceeded(
                 f"[{self.label}] İterasyon sınırı aşıldı ({self.iterations} > {self.max_iterations} @ {step_name})"
             )
+        # Brief thermal/scheduler breathing yield every 2 ticks to avoid 100% continuous all-core saturation
+        if (self.iterations % 2) == 0:
+            time.sleep(0.008)
         # Check process + system-wide memory pressure every 4 ticks (fast Win32 API call, <0.05ms)
         if (self.iterations % 4) == 0:
             info = get_system_memory_info()

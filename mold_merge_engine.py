@@ -136,10 +136,26 @@ def merge_compatible_easy_pieces(
                 demold_ok = False
                 if res.ok and islands == 1 and open_e == 0:
                     memory_manager.GLOBAL_CACHE.invalidate_object(pa)
-                    cand_col = collision_engine.MeshCollider(pa)
-                    pull_dir = (dir_a + dir_b).normalized()
-                    cres = collision_engine.check_swept_path(cand_col, src_collider, pull_dir, sweep_dist, tol)
-                    demold_ok = (cres.state != collision_engine.COLLISION)
+                    from . import exact_swept_oracle as eso
+                    cand_pull_dirs = []
+                    for orig_p in (pa, pb):
+                        opd = orig_p.get("easymold_pull_dir")
+                        if opd is not None and len(opd) == 3 and Vector(opd).length > 1e-4:
+                            cand_pull_dirs.append(Vector(opd).normalized())
+                    cand_pull_dirs.append((dir_a + dir_b).normalized())
+                    best_merge_dir = None
+                    for pdir in cand_pull_dirs:
+                        er = eso.check_exact_continuous_extraction(
+                            pa, source, pdir,
+                            grid_step_mm=0.55, max_grid_dim=96,
+                            depth_tol_mm=0.35, max_allowed_vol_mm3=1.4,
+                        )
+                        if er.is_clear:
+                            best_merge_dir = pdir
+                            break
+                    demold_ok = best_merge_dir is not None
+                    if demold_ok:
+                        pa["easymold_pull_dir"] = (float(best_merge_dir.x), float(best_merge_dir.y), float(best_merge_dir.z))
 
                 if res.ok and islands == 1 and open_e == 0 and demold_ok:
                     # Commit merge: remove pb and backup_mesh

@@ -224,16 +224,26 @@ def build_silicone_master_and_mother_mold(
     *,
     silicone_wall_mm: float = 7.0,
     mother_wall_mm: float = 10.0,
+    draft_deg: float = 4.0,
     contoured_draft: bool = True,
     casting_material: str = "EPOXY",
+    shore_a: Optional[float] = None,
+    elongation_limit_pct: Optional[float] = None,
+    tear_strength_kn_m: Optional[float] = None,
+    datasheet_verified: bool = False,
+    split_axis_override: Optional[str] = None,
+    collection_name: Optional[str] = None,
     context: Any = None,
 ) -> Dict[str, Any]:
-    """WP-03 / v7.0.0 Workflow B: Build 2-stage Homothetic Drafted Silicone + Rigid Mother Mold.
+    """WP-03 / v7.1.0 Workflow B: Build 2-stage Homothetic Drafted Silicone + Rigid Mother Mold.
 
-    Explicitly separates and evaluates ALL THREE physical extraction problems:
-      - Stage 1A (Master -> Silicone): Rigid 3D-printed master removal from flexible silicone.
-      - Stage 1B (Final Cast Epoxy/Plaster -> Silicone): Cast product release considering shrinkage & fragility.
-      - Stage 2  (Silicone -> Rigid Mother Mold): Exact Continuous Swept-Shadow verified rigid shell opening!
+    Explicitly separates and evaluates ALL THREE physical extraction problems with independent
+    status and confidence (NEVER conflating rigid-body clearance with elastomer deformation!):
+      - Stage 1A (Master -> Silicone): Rigid 3D-printed master removal from flexible silicone
+        considering Shore A hardness, estimated undercut peel strain, tear risk & min silicone wall.
+      - Stage 1B (Final Cast Epoxy/Plaster -> Silicone): Cast product release considering separate
+        Epoxy (shrinkage/exotherm/viscosity) vs Plaster (brittleness/+expansion/water-ratio) profiles.
+      - Stage 2  (Silicone -> Rigid Mother Mold): Continuous Swept-Shadow verified rigid shell opening!
     """
     from . import exact_swept_oracle as eso, topology_anatomy_analyzer as taa
 
@@ -243,21 +253,59 @@ def build_silicone_master_and_mother_mold(
     s_ctr = (s_lo + s_hi) * 0.5
 
     dom = taa.analyze_domain_and_topology(source)
-    p_ax = dom.recommended_parting_axis if dom.recommended_parting_axis in ("X", "Y", "Z") else "Y"
+    p_ax = (
+        str(split_axis_override).upper()
+        if split_axis_override and str(split_axis_override).upper() in ("X", "Y", "Z")
+        else (dom.recommended_parting_axis if dom.recommended_parting_axis in ("X", "Y", "Z") else "Y")
+    )
     n_ax = {"X": Vector((1, 0, 0)), "Y": Vector((0, 1, 0)), "Z": Vector((0, 0, 1))}[p_ax]
 
     hard_pct = float(dom.hard_zone_pct)
     silicone_parts = 1 if hard_pct <= 12.0 else 2
-    stage1a_master_ok = hard_pct <= 45.0
-    # Plaster is brittle on thin overhangs; thin feathers need 2-part silicone + Shore 15-20A
     mat_up = str(casting_material or "EPOXY").upper()
-    stage1b_cast_ok = (hard_pct <= 35.0) if "PLASTER" not in mat_up else (hard_pct <= 28.0 or silicone_parts >= 2)
+    is_plaster = any(k in mat_up for k in ("PLASTER", "ALCI", "GYPSUM"))
+    cast_profile = get_casting_engineering_profile(mat_up, float(s_sz.z))
+
+    # v7.1.0 Honest elastomer & datasheet parameter evaluation (never fake elastomer FEA PASS!)
+    eff_shore = float(shore_a) if shore_a is not None else (15.0 if is_plaster else 22.0)
+    eff_elong = float(elongation_limit_pct) if elongation_limit_pct is not None else (450.0 if eff_shore <= 20.0 else 320.0)
+    eff_tear = float(tear_strength_kn_m) if tear_strength_kn_m is not None else 18.0
+    missing_elastomer_params: List[str] = []
+    if shore_a is None:
+        missing_elastomer_params.append("Silikon Shore A sertliği")
+    if elongation_limit_pct is None:
+        missing_elastomer_params.append("Silikon kopma uzaması (%)")
+    if tear_strength_kn_m is None:
+        missing_elastomer_params.append("Silikon yırtılma dayanımı (kN/m)")
+
+    # Estimate local peel strain proxy from undercut ratio and minimum silicone wall
+    est_peel_strain_pct = round(min(180.0, hard_pct * (1.8 if silicone_parts == 1 else 1.15)), 1)
+    safe_strain_budget = eff_elong * 0.25  # conservative elastic peeling margin (25% of elongation at break)
+    tear_risk = "LOW" if (silicone_wall_mm >= 6.0 and eff_tear >= 15.0 and est_peel_strain_pct < safe_strain_budget) else ("MEDIUM" if silicone_wall_mm >= 4.0 else "HIGH")
+
+    geom_1a_ok = (hard_pct <= 45.0) and (silicone_wall_mm >= 4.0) and (est_peel_strain_pct <= safe_strain_budget)
+    geom_1b_ok = (hard_pct <= 35.0) if (not is_plaster) else ((hard_pct <= 30.0 or silicone_parts >= 2) and eff_shore <= 22.0)
+
+    if not datasheet_verified or missing_elastomer_params:
+        stage1a_status = "CONDITIONAL_MISSING_DATASHEET" if geom_1a_ok else "INCONCLUSIVE_HIGH_STRAIN"
+        stage1a_conf = "ESTIMATE_ONLY"
+        stage1b_status = "CONDITIONAL_MISSING_DATASHEET" if geom_1b_ok else "WARNING_BRITTLE_RISK"
+        stage1b_conf = "ESTIMATE_ONLY"
+    else:
+        stage1a_status = "PASS" if geom_1a_ok else "FAIL"
+        stage1a_conf = "DATASHEET_BOUNDED_ANALYTIC"
+        stage1b_status = "PASS" if geom_1b_ok else "WARNING"
+        stage1b_conf = "DATASHEET_BOUNDED_ANALYTIC"
+
+    stage1a_master_ok = geom_1a_ok
+    stage1b_cast_ok = geom_1b_ok
     stage1b_note_tr = (
-        f"Nihai döküm ({mat_up}) → Silikon çıkarma: {'UYGUN' if stage1b_cast_ok else 'DİKKAT'} "
-        f"(esnek Shore 20-25A silikon, {silicone_parts} parçalı ayrım, yüz/fizyonomi hattı={p_ax} korunur)."
+        f"Nihai döküm ({cast_profile['profile_id']}) → Silikon çıkarma [{stage1b_status}]: "
+        f"Shore {eff_shore:.0f}A, tahmini gerinim≈%{est_peel_strain_pct}, yırtılma riski={tear_risk}, "
+        f"{silicone_parts} parçalı ayrım (eksen={p_ax})."
     )
 
-    cname = f"EM_SiliconeWorkflow_{source.name}"
+    cname = collection_name or f"EM_SiliconeWorkflow_{source.name}"
     old_c = bpy.data.collections.get(cname)
     if old_c is not None:
         for o in list(old_c.objects):
@@ -267,11 +315,12 @@ def build_silicone_master_and_mother_mold(
     ctx.scene.collection.children.link(coll)
     coll["easymold_source_name"] = source.name
     coll["easymold_workflow"] = "SILICONE_MASTER_MOTHER_MOLD"
+    coll["easymold_casting_profile"] = cast_profile["profile_id"]
 
-    # v7.0.0: Build mathematically zero-undercut homothetic drafted contoured silicone shell!
+    # Build mathematically zero-undercut homothetic drafted contoured silicone shell!
     sil_env = _build_homothetic_drafted_silicone_shell(
         source, "EM_Silicone_Envelope_Preview",
-        split_axis=p_ax, pad_mm=silicone_wall_mm, draft_deg=4.0, contoured=contoured_draft, coll=coll,
+        split_axis=p_ax, pad_mm=silicone_wall_mm, draft_deg=draft_deg, contoured=contoured_draft, coll=coll,
     )
     e_lo, e_hi = amo._aabb_world(sil_env)
     e_ctr = (e_lo + e_hi) * 0.5
@@ -305,11 +354,12 @@ def build_silicone_master_and_mother_mold(
         pdir = n_ax * sign
         h["easymold_pull_dir"] = (float(pdir.x), float(pdir.y), float(pdir.z))
         em_export.set_down(h, [(0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)])
-        er = eso.check_exact_continuous_extraction(h, sil_env, pdir, grid_step_mm=0.8, max_grid_dim=64)
+        er = eso.check_exact_continuous_extraction(h, sil_env, pdir, grid_step_mm=0.6, max_grid_dim=96)
         if not er.is_clear:
             oracle_clear = False
 
     stage2_ok = bool(r_sub.ok and len(halves) == 2 and all(utils.open_edges(h.data) == 0 for h in halves) and oracle_clear)
+    stage2_status = "PASS" if stage2_ok else "FAIL"
     src_vol = max(0.0, float(utils.mesh_volume(source.data)))
     sil_env_vol = max(src_vol + 1000.0, float(utils.mesh_volume(sil_env.data)))
     sil_vol_cm3 = max(1.0, (sil_env_vol - src_vol) / 1000.0)
@@ -317,25 +367,46 @@ def build_silicone_master_and_mother_mold(
     return {
         "ok": stage1a_master_ok and stage1b_cast_ok and stage2_ok,
         "workflow_id": "WORKFLOW_B_SILICONE_MOTHER_MOLD",
-        "title_tr": f"Silikon Kalıp ({silicone_parts} parça, draftlı) + 2 Parça Sert Mother Mold Kabuğu",
+        "workflow_type": "SILICONE_MASTER",
+        "title_tr": f"Silikon Kalıp ({silicone_parts} parça, {draft_deg:.0f}° draft, {cast_profile['profile_id']}) + 2 Parça Sert Mother Mold",
         "collection_name": cname,
         "parting_axis": p_ax,
         "physiognomy_protected": bool(dom.protect_front_physiognomy),
         "silicone_parts": silicone_parts,
         "mother_mold_pieces": len(halves),
+        "silicone_wall_mm": float(silicone_wall_mm),
+        "mother_wall_mm": float(mother_wall_mm),
+        "draft_deg": float(draft_deg),
         "silicone_volume_cm3": round(sil_vol_cm3, 1),
+        "casting_profile": cast_profile,
+        "elastomer_profile": {
+            "shore_a": eff_shore,
+            "elongation_limit_pct": eff_elong,
+            "tear_strength_kn_m": eff_tear,
+            "est_peel_strain_pct": est_peel_strain_pct,
+            "safe_strain_budget_pct": round(safe_strain_budget, 1),
+            "tear_risk": tear_risk,
+            "datasheet_verified": bool(datasheet_verified),
+            "missing_params": missing_elastomer_params,
+        },
         "stage1_master_to_silicone_ok": stage1a_master_ok,
+        "stage1a_status": stage1a_status,
+        "stage1a_confidence": stage1a_conf,
         "stage1b_cast_to_silicone_ok": stage1b_cast_ok,
+        "stage1b_status": stage1b_status,
+        "stage1b_confidence": stage1b_conf,
         "stage1b_note_tr": stage1b_note_tr,
         "stage2_mother_mold_open_ok": stage2_ok,
+        "stage2_status": stage2_status,
+        "stage2_confidence": "CONTINUOUS_ORACLE",
         "stage2_exact_oracle_clear": oracle_clear,
         "hard_zone_pct": hard_pct,
+        "physical_verified": False,
         "summary_tr": (
-            f"Silikon İş Akışı ({'Konturlu Draftlı' if contoured_draft else 'Kutu'}, eksen={p_ax}): "
-            f"{silicone_parts} parçalı silikon (~{sil_vol_cm3:.0f} cm³) + {len(halves)} parçalı Mother Mold | "
-            f"Aşama 1A (Ana Model→Silikon)={'PASS' if stage1a_master_ok else 'UYARI'}, "
-            f"Aşama 1B (Döküm→Silikon)={'PASS' if stage1b_cast_ok else 'UYARI'}, "
-            f"Aşama 2 (Mother Mold Oracle)={'PASS' if stage2_ok else 'FAIL'}."
+            f"Silikon İş Akışı ({'Konturlu Draftlı' if contoured_draft else 'Kutu'}, eksen={p_ax}, {cast_profile['profile_id']}): "
+            f"{silicone_parts}p silikon (~{sil_vol_cm3:.0f} cm³, Shore {eff_shore:.0f}A) + {len(halves)}p Mother Mold | "
+            f"1A (Master→Silikon)={stage1a_status}, 1B (Döküm→Silikon)={stage1b_status}, "
+            f"2 (Mother Mold Oracle)={stage2_status}."
         ),
     }
 

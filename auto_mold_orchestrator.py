@@ -729,6 +729,35 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                         if jitter_vec is not None:
                             cutter_obj.matrix_world = Matrix.Translation(jitter_vec) @ orig_mw
                         try:
+                            # v7.2.0: Fast native C++ manifold3d hardware baking first (0 open edges, 0 TBB stalls!)
+                            if pre_open == 0:
+                                try:
+                                    from . import native_mesh_accelerator as _nma
+                                    if _nma.is_available():
+                                        bak_m = p_obj.data.copy()
+                                        ok_cpp, _mc = _nma.boolean_blender_obj_m3d(
+                                            p_obj, cutter_obj, op_name,
+                                            require_single_island=True,
+                                        )
+                                        if ok_cpp and len(p_obj.data.polygons) >= 4 and utils.open_edges(p_obj.data) == 0:
+                                            new_vol = max(0.0, float(utils.mesh_volume(p_obj.data)))
+                                            vol_bad = False
+                                            if pre_vol > 10.0:
+                                                if op_name == 'UNION' and (new_vol < pre_vol * 0.94 or new_vol > pre_vol * 1.45):
+                                                    vol_bad = True
+                                                elif op_name == 'DIFFERENCE' and (new_vol < pre_vol * 0.65 or new_vol > pre_vol * 1.05):
+                                                    vol_bad = True
+                                            if not vol_bad:
+                                                stale_meshes.append(bak_m)
+                                                return True
+                                        # Rollback failed/collapsed C++ attempt cleanly
+                                        bad_m = p_obj.data
+                                        p_obj.data = bak_m
+                                        if bad_m is not bak_m and bad_m.users == 0:
+                                            stale_meshes.append(bad_m)
+                                except Exception:
+                                    pass
+
                             for slv in try_solvers:
                                 mod = p_obj.modifiers.new(name=f"EM_Bake_{op_name}", type='BOOLEAN')
                                 mod.operation = op_name
@@ -745,6 +774,14 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
                                 if pre_open == 0 and utils.open_edges(new_m) > 0:
                                     bpy.data.meshes.remove(new_m)
                                     continue
+                                # v7.2.0 Single-Island Guard: NEVER let a sealing groove, mark, or pin split a piece into 2+ islands!
+                                try:
+                                    from . import symmetric_cut_engine as _sce_chk
+                                    if _sce_chk.count_mesh_islands(new_m) > 1:
+                                        bpy.data.meshes.remove(new_m)
+                                        continue
+                                except Exception:
+                                    pass
                                 # v3.1.0 Volume-Conservation Guard: NEVER allow a hardware Boolean to collapse a mold block!
                                 new_vol = max(0.0, float(utils.mesh_volume(new_m)))
                                 if pre_vol > 10.0:
@@ -1092,9 +1129,15 @@ def auto_generate_mold(
         for c in sem.components:
             if c.is_main:
                 continue
+            # v7.2.0: Ignore open-STL micro-triangle crumbs (volume < 15 mm3 or tiny bbox < 3 mm)
+            # so broken fantasy STLs never spawn 20+ phantom 14mm solid core cubes!
+            c_lo = Vector(c.bbox_min_mm)
+            c_hi = Vector(c.bbox_max_mm)
+            c_diag = float((c_hi - c_lo).length)
+            c_box_vol = float((c_hi.x - c_lo.x) * (c_hi.y - c_lo.y) * (c_hi.z - c_lo.z))
             if c.min_distance_to_main_mm < float(weld_tolerance_mm):
                 close_islands.append(c)
-            else:
+            elif c_diag >= 3.0 and c_box_vol >= 15.0 and len(far_islands) < 4:
                 far_islands.append(c)
 
         work_source = source
@@ -1124,6 +1167,34 @@ def auto_generate_mold(
                 )
         else:
             post_weld_components = sem.component_count
+
+        # v7.2.0: Pre-repair open/non-manifold source STL into a 100% watertight working solid
+        # (NEVER modifies original `source`!) so cavity carving never inherits open edges!
+        try:
+            if utils.open_edges(work_source.data) > 0:
+                from . import native_mesh_accelerator as _nma
+                rep_obj, rep_created, _rep_m, rep_meta = _nma.build_repaired_work_source_obj(
+                    work_source, max_faces=85000, voxel_div=230.0
+                )
+                if rep_created and rep_obj is not None:
+                    if temp_weld_obj is not None and temp_weld_obj is not rep_obj:
+                        old_tw = temp_weld_obj.data
+                        bpy.data.objects.remove(temp_weld_obj, do_unlink=True)
+                        if old_tw is not None and old_tw.users == 0:
+                            bpy.data.meshes.remove(old_tw)
+                    temp_weld_obj = rep_obj
+                    work_source = rep_obj
+                    # Micro-specks from broken STL are cleaned during watertight remesh; drop bogus tiny cores
+                    far_islands = [
+                        c for c in far_islands
+                        if (Vector(c.bbox_max_mm) - Vector(c.bbox_min_mm)).length >= 6.0
+                    ]
+                    decision_log.append(
+                        f"Açık/bozuk kaynak STL su geçirmez çalışma kopyasına onarıldı "
+                        f"({rep_meta.get('repair_method', 'remesh')}, orijinal model değiştirilmedi)."
+                    )
+        except Exception:
+            pass
 
         if inject_fault == "after_step1":
             raise RuntimeError("INJECTED_FAULT_AFTER_STEP1")
@@ -1174,9 +1245,11 @@ def auto_generate_mold(
             props.bolt_count = 2
             props.mold_parts = str(chosen_cfg.target_parts) if str(chosen_cfg.target_parts) in ('2', '4') else '2'
             props.split_axis = chosen_cfg.split_axis
-            props.margin = float(chosen_cfg.margin_mm)
+            # v7.2.0: NEVER overwrite the user's chosen wall thickness (`margin`)! Only set fallback if <= 0.1!
+            if float(getattr(props, "margin", 0.0)) <= 0.1:
+                props.margin = float(chosen_cfg.margin_mm)
             props.use_bolts = True
-            props.use_keys = True
+            props.use_keys = (str(getattr(props, "pin_shape", "CONICAL")) != "NONE")
             props.use_sprues = True
 
         master_mesh, cavity_mesh, bmin, bmax, size = multi_part_engine.prepare_cavity_base(work_source, props)
@@ -1363,30 +1436,33 @@ def auto_generate_mold(
             (mold_hi[u_idx] - edge_in, mid_pt[v_idx] - min(span_v * 0.14, 5.5)),
         ]
         pin_shape = str(getattr(props, "pin_shape", "CONICAL")) if props is not None else "CONICAL"
-        for idx, (pu, pv) in enumerate(pin_uv_offsets, 1):
-            loc = Vector((0.0, 0.0, 0.0))
-            loc[s_idx] = split_coord
-            loc[u_idx] = pu
-            loc[v_idx] = pv
-            # Verify clearance from initial cyclic corner bolts; nudge along v_idx toward center if needed
-            if not _point_clear_of_cylinders(loc, bolt_objs, min_clearance=pin_base_r + 3.5):
-                loc[v_idx] = mid_pt[v_idx] + (3.0 if idx == 1 else -4.0)
-            male_obj, female_obj = mold_boolean_engine.create_registration_pair(
-                f"{idx:02d}",
-                loc,
-                p_dir,
-                shape=pin_shape,
-                base_radius_mm=pin_base_r,
-                tip_radius_mm=pin_tip_r,
-                height_mm=max(2.5, min(4.5, pin_base_r * 1.4)),
-                clearance_mm=tol_mm,
-                coll=coll,
+        if pin_shape != "NONE":
+            for idx, (pu, pv) in enumerate(pin_uv_offsets, 1):
+                loc = Vector((0.0, 0.0, 0.0))
+                loc[s_idx] = split_coord
+                loc[u_idx] = pu
+                loc[v_idx] = pv
+                # Verify clearance from initial cyclic corner bolts; nudge along v_idx toward center if needed
+                if not _point_clear_of_cylinders(loc, bolt_objs, min_clearance=pin_base_r + 3.5):
+                    loc[v_idx] = mid_pt[v_idx] + (3.0 if idx == 1 else -4.0)
+                male_obj, female_obj = mold_boolean_engine.create_registration_pair(
+                    f"{idx:02d}",
+                    loc,
+                    p_dir,
+                    shape=pin_shape,
+                    base_radius_mm=pin_base_r,
+                    tip_radius_mm=pin_tip_r,
+                    height_mm=max(2.5, min(4.5, pin_base_r * 1.4)),
+                    clearance_mm=tol_mm,
+                    coll=coll,
+                )
+                pin_objs.extend([male_obj, female_obj])
+                pin_pairs.append((male_obj, female_obj, split_coord))
+            decision_log.append(
+                f"{len(pin_pairs)} çift asimetrik {pin_shape} erkek/dişi hizalama pimi oluşturuldu (tolerans={tol_mm:.2f} mm)."
             )
-            pin_objs.extend([male_obj, female_obj])
-            pin_pairs.append((male_obj, female_obj, split_coord))
-        decision_log.append(
-            f"{len(pin_pairs)} çift asimetrik {pin_shape} erkek/dişi hizalama pimi oluşturuldu (tolerans={tol_mm:.2f} mm)."
-        )
+        else:
+            decision_log.append("Hizalama pimleri kullanıcı ayarı gereği (Pim Şekli=NONE) atlandı.")
 
         # ------------------------------------------------------------------
         # Step 4/5: Connected Pouring Channel (+ Funnel) & Open-to-Air Vents
@@ -1986,7 +2062,8 @@ def smart_auto_mold_decision(
 
     if prefer_regional_on_organic and is_complex_organic:
         ars_res = ars.generate_best_regional_candidate(
-            source, props, context=ctx, max_candidates=max_candidates, keep_failed_best=True
+            source, props, context=ctx, max_candidates=max_candidates, keep_failed_best=True,
+            decomposition=decomp,
         )
         ars_res["route"] = "ADAPTIVE_REGIONAL_PRIMARY"
         ars_res["domain"] = dom.to_dict()

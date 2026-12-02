@@ -1127,6 +1127,7 @@ _SCENE_REPORT_PROPS = (
     "easymold_draft_heatmap_summary",
     "easymold_wizard_short_status",
     "easymold_wizard_short_advice",
+    "easymold_qa_detailed_report_text",
 )
 
 

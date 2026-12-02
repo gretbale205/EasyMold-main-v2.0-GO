@@ -290,6 +290,15 @@ def build_package(output_dir: str, repo_root: Optional[str] = None, version: Opt
                 arc = os.path.relpath(fp, root).replace("\\", "/")
                 whitelist_files.append((fp, arc))
 
+    # Bundled native C++ wheels directory (e.g. wheels/manifold3d-*.whl)
+    wheels_dir = os.path.join(root, "wheels")
+    if os.path.isdir(wheels_dir):
+        for fn in sorted(os.listdir(wheels_dir)):
+            if fn.endswith(".whl"):
+                fp = os.path.join(wheels_dir, fn)
+                arc = f"wheels/{fn}"
+                whitelist_files.append((fp, arc))
+
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for full, arc in whitelist_files:
             zf.write(full, arcname=arc)

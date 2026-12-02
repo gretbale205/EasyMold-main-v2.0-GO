@@ -2145,7 +2145,7 @@ class EASYMOLD_OT_auto_repair_mold(bpy.types.Operator):
 class EASYMOLD_OT_usability_test(bpy.types.Operator):
     bl_idname = "object.easymold_usability_test"
     bl_label = "Kullanılabilirlik Testi"
-    bl_description = "Mevcut kalıp üzerinde 14-nokta bağımsız çıkarılabilirlik, pim, sızdırmazlık ve baskı testi çalıştır"
+    bl_description = "Mevcut kalıp üzerinde 19-nokta bağımsız C++ 3B çıkarılabilirlik, pim, sızdırmazlık ve baskı testi çalıştır"
     bl_options = {'REGISTER'}
 
     def execute(self, context):
@@ -2160,7 +2160,7 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
         max_p = int(getattr(context.scene.easymold_props, "max_mold_parts", 16))
         pcs_now = auto_mold_orchestrator.get_group_pieces(coll) if coll is not None else []
         if len(pcs_now) > max_p and not any(r.action_type == "REDUCE_PART_COUNT" for r in recs):
-            recs.insert(0, mold_revision_engine.ActionableRecommendation(
+            recs.append(mold_revision_engine.ActionableRecommendation(
                 rec_id="REC_REDUCE_PARTS",
                 region="Parça Sayısı",
                 problem_tr=f"Kalıp {len(pcs_now)} parçaya bölünmüş (hedef <= {max_p}).",
@@ -2169,7 +2169,24 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
                 risk_tr="Düşük; V-yedeği saklanır.",
                 action_type="REDUCE_PART_COUNT",
             ))
-        context.scene.easymold_wizard_short_status = qa.summary_tr
+
+        # v7.2.0: Build full clipboard-copyable Turkish error & per-part diagnostic report!
+        detailed_txt = mold_qa_validator.format_detailed_qa_report_tr(
+            qa, coll=coll, source=source, recommendations=recs
+        )
+        context.scene.easymold_qa_detailed_report_text = detailed_txt
+        vset = getattr(context.scene, "easymold_variant_settings", None)
+        if vset is not None:
+            vset.last_error_report_text = "" if qa.production_ready else detailed_txt
+
+        # Include exact locked/broken piece names right in the short UI status!
+        locked_names = [p.name for p in pcs_now if bool(p.get("easymold_is_locked", False))]
+        if locked_names and not qa.production_ready:
+            l_tag = ", ".join(locked_names[:3]) + (f" (+{len(locked_names)-3})" if len(locked_names) > 3 else "")
+            context.scene.easymold_wizard_short_status = f"{qa.summary_tr} | Kilitli: {l_tag}"
+        else:
+            context.scene.easymold_wizard_short_status = qa.summary_tr
+
         if qa.production_ready:
             context.scene.easymold_wizard_short_advice = "Sorun yok — üretime hazır."
             context.scene.easymold_wizard_rec_action = ""
@@ -2177,10 +2194,90 @@ class EASYMOLD_OT_usability_test(bpy.types.Operator):
             context.scene.easymold_wizard_short_advice = recs[0].action_tr
             context.scene.easymold_wizard_rec_action = recs[0].action_type
         else:
-            context.scene.easymold_wizard_short_advice = "Otomatik öneriler tükendi — 'En Az Parçayla Optimize Et' veya manuel lokal kesim deneyin."
-            context.scene.easymold_wizard_rec_action = ""
+            context.scene.easymold_wizard_short_advice = "Sorunlu parçaları 'Sorunlu Parçayı Otomatik Düzelt' ile bölebilir veya manuel kesim ekleyebilirsiniz."
+            context.scene.easymold_wizard_rec_action = "AUTOFIX_LOCKED_PARTS"
         level = 'INFO' if qa.production_ready else 'WARNING'
         self.report({level}, qa.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_copy_qa_report(bpy.types.Operator):
+    bl_idname = "object.easymold_copy_qa_report"
+    bl_label = "Test Raporunu Kopyala"
+    bl_description = "Test Et sonucu oluşan detaylı parça bazlı hata/tanı raporunu panoya kopyala"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        txt = str(getattr(context.scene, "easymold_qa_detailed_report_text", "") or "")
+        if not txt:
+            txt = str(getattr(context.scene, "easymold_wizard_short_status", "") or "")
+        if not txt:
+            self.report({'WARNING'}, "Kopyalanacak test raporu yok (önce Test Et'e basın).")
+            return {'CANCELLED'}
+        context.window_manager.clipboard = txt
+        self.report({'INFO'}, f"Test raporu panoya kopyalandı ({len(txt)} karakter).")
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_save_qa_report_txt(bpy.types.Operator):
+    bl_idname = "object.easymold_save_qa_report_txt"
+    bl_label = "Test Raporunu TXT Kaydet"
+    bl_description = "Detaylı parça bazlı test ve hata raporunu TXT dosyası olarak kaydet"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        import os as _os, tempfile as _tf, time as _tm
+        txt = str(getattr(context.scene, "easymold_qa_detailed_report_text", "") or "")
+        if not txt:
+            txt = str(getattr(context.scene, "easymold_wizard_short_status", "") or "")
+        if not txt:
+            self.report({'WARNING'}, "Kaydedilecek test raporu yok (önce Test Et'e basın).")
+            return {'CANCELLED'}
+        base_dir = _os.path.dirname(bpy.data.filepath) if bpy.data.filepath else _tf.gettempdir()
+        if not base_dir or not _os.path.isdir(base_dir):
+            base_dir = _tf.gettempdir()
+        out_path = _os.path.join(base_dir, f"easymold_test_raporu_{_tm.strftime('%Y%m%d_%H%M%S')}.txt")
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(txt)
+        context.window_manager.clipboard = out_path
+        self.report({'INFO'}, f"Test raporu kaydedildi: {out_path}")
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_autofix_locked_parts(bpy.types.Operator):
+    bl_idname = "object.easymold_autofix_locked_parts"
+    bl_label = "Sorunlu Parçayı Otomatik Düzelt"
+    bl_description = "Test Et ile tespit edilen kilitli, açık kenarlı veya çok-adacıklı parçaları V-yedeği alarak hedefli olarak otomatik böl ve onar"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    max_extra_parts: bpy.props.IntProperty(name="Maks Ek Parça", default=12, min=2, max=48)
+    max_rounds: bpy.props.IntProperty(name="Tur", default=3, min=1, max=6)
+
+    def execute(self, context):
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        res = mold_revision_engine.autofix_locked_and_broken_parts(
+            context=context,
+            source=source,
+            max_extra_parts=int(self.max_extra_parts),
+            max_rounds=int(self.max_rounds),
+        )
+        if not res.get("ok"):
+            self.report({'WARNING'}, res.get("summary_tr", "Otomatik düzeltme yapılamadı."))
+            return {'CANCELLED'}
+        context.scene.easymold_wizard_short_status = res["summary_tr"]
+        if res.get("detailed_report_text"):
+            context.scene.easymold_qa_detailed_report_text = res["detailed_report_text"]
+        if res.get("production_ready"):
+            context.scene.easymold_wizard_short_advice = "Sorunlu parçalar düzeltildi — üretime hazır!"
+            context.scene.easymold_wizard_rec_action = ""
+        else:
+            context.scene.easymold_wizard_short_advice = (
+                f"Kilitli parça: {res.get('locked_before')}->{res.get('locked_after')} "
+                f"({res.get('blocked_vol_before_mm3', 0):.0f}->{res.get('blocked_vol_after_mm3', 0):.0f} mm³). "
+                "Kalan kilitli parçalar için tekrar çalıştırabilir veya manuel kesim ekleyebilirsiniz."
+            )
+            context.scene.easymold_wizard_rec_action = "AUTOFIX_LOCKED_PARTS"
+        self.report({'INFO' if res.get("production_ready") else 'WARNING'}, res["summary_tr"])
         return {'FINISHED'}
 
 
@@ -2595,21 +2692,36 @@ class EASYMOLD_OT_generate_adaptive_regional(bpy.types.Operator):
         n_cands = len(cands)
         n_pcs = int(best.get("piece_count", 0) or 0)
         title = str(best.get("title_tr", "Bölgesel Aday"))
+        locked_names = list(best.get("locked_piece_names") or [])
+
+        # Populate detailed copyable report immediately!
+        best_coll = res.get("collection")
+        if best_coll is not None and isinstance(best.get("qa_report"), dict):
+            try:
+                qa_now = mold_qa_validator.run_independent_mold_qa(src, best_coll, props)
+                recs_now = mold_revision_engine.generate_actionable_recommendations(src, qa_now, coll=best_coll)
+                context.scene.easymold_qa_detailed_report_text = mold_qa_validator.format_detailed_qa_report_tr(
+                    qa_now, coll=best_coll, source=src, recommendations=recs_now
+                )
+            except Exception:
+                pass
 
         if ready:
             status_txt = f"PASS (Üretime Hazır=True): {title} ({n_pcs} parça, {n_cands} aday kıyaslandı, {res.get('elapsed_s', 0)}s)"
-            adv_txt = f"Kazanan aday bağımsız QA onaylı ({n_pcs} parça). Dışa Aktar ile STL/3MF alabilirsiniz."
+            adv_txt = f"Kazanan doğrudan kalıp bağımsız QA onaylı ({n_pcs} parça). Dışa Aktar ile STL/3MF alabilirsiniz."
+            context.scene.easymold_wizard_rec_action = ""
             level = 'INFO'
         else:
-            warn_txt = res.get("warning") or "Hiçbir sert aday bağımsız QA'dan geçemedi."
-            status_txt = f"FAIL (Üretime Hazır=False): {n_cands} aday denendi, en iyi={n_pcs} parça. {warn_txt}"
+            l_tag = ", ".join(locked_names[:3]) + (f" (+{len(locked_names)-3})" if len(locked_names) > 3 else "") if locked_names else "Kilitli parçalar"
+            status_txt = f"FAIL (Üretime Hazır=False): {n_pcs} parça üretildi, kilitli={len(locked_names)} ({l_tag})."
             adv_txt = (
-                "Sert kalıpta kilit kaldı: 'Silikon + Mother Mold Kabuğu Oluştur' alternatifini kullanın (export gate aktif)."
+                f"Sorunlu parçalar ({l_tag}) için 'Sorunlu Parçayı Otomatik Düzelt' butonuna basın veya Test Et raporunu kopyalayın."
             )
+            context.scene.easymold_wizard_rec_action = "AUTOFIX_LOCKED_PARTS"
             level = 'WARNING'
 
-        context.scene.easymold_wizard_short_status = status_txt[:160]
-        context.scene.easymold_wizard_short_advice = adv_txt[:120]
+        context.scene.easymold_wizard_short_status = status_txt[:240]
+        context.scene.easymold_wizard_short_advice = adv_txt[:200]
         if props is not None and hasattr(props, "wizard_qa_summary"):
             props.wizard_qa_summary = best.get("qa_report", {}).get("summary_tr", status_txt)
 
@@ -2727,6 +2839,67 @@ class EASYMOLD_OT_hybrid_compare_workflows(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class EASYMOLD_OT_plan_parting_candidates(bpy.types.Operator):
+    """v7.1.0: Kaynak modeli değiştirmeden topoloji, bölge grafı ve kesit boyun adaylarını (P=(O,N,R)) analiz et."""
+    bl_idname = "object.easymold_plan_parting_candidates"
+    bl_label = "Kesim Adaylarını Planla (v7.1)"
+    bl_description = "Kaynak modeli değiştirmeden topolojik bileşenleri, bölge grafını ve serbest 3D kesim adaylarını (CANDIDATE_ONLY) raporlar"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import auto_mold_orchestrator as amo, geometric_parting_planner as gpp
+        src = amo.resolve_real_source(context)
+        if src is None:
+            self.report({'ERROR'}, "Önce bir 3D kaynak model seçin.")
+            return {'CANCELLED'}
+        plan = gpp.build_geometric_parting_plan(src, context=context)
+        if not plan.get("ok"):
+            self.report({'ERROR'}, plan.get("error", "Kesim planlaması başarısız."))
+            return {'CANCELLED'}
+        context.scene["easymold_parting_plan_json"] = json.dumps(
+            {
+                "primary_candidates": plan.get("primary_candidates", []),
+                "local_candidates": plan.get("local_candidates", []),
+                "disconnected_components": plan.get("disconnected_components"),
+                "region_count": plan.get("region_count"),
+                "summary_tr": plan.get("summary_tr", ""),
+            },
+            ensure_ascii=False,
+        )
+        msg = plan.get("summary_tr", "Kesim adayları planlandı.")
+        context.scene.easymold_wizard_short_status = msg[:160]
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_export_failure_diagnostics(bpy.types.Operator):
+    """v7.1.0: Aktif kalıp için her parçanın kilit noktası, denenen yönler ve QA hata kodlarıyla failure_diagnostics.json üret."""
+    bl_idname = "object.easymold_export_failure_diagnostics"
+    bl_label = "Hata Tanı Raporu (failure_diagnostics.json)"
+    bl_description = "Aktif kalıptaki her parça için kilitlenme noktası, denenen çekiş yönleri, cidar kalınlığı ve QA hata kodlarını JSON olarak kaydeder"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import auto_mold_orchestrator as amo, failure_diagnostics as fd
+        src = amo.resolve_real_source(context)
+        coll = amo.resolve_mold_group(context=context, source=src)
+        if src is None or coll is None:
+            self.report({'WARNING'}, "Tanı raporu için geçerli kaynak model ve aktif kalıp bulunamadı.")
+            return {'CANCELLED'}
+        out_path = os.path.join(_resolve_report_dir(context.scene), "failure_diagnostics.json")
+        rep = fd.export_failure_diagnostics(src, coll, out_path, props=getattr(context.scene, "easymold_props", None))
+        if not rep.get("ok"):
+            self.report({'ERROR'}, rep.get("error", "Hata tanı raporu oluşturulamadı."))
+            return {'CANCELLED'}
+        msg = (
+            f"Tanı Raporu: {rep['piece_count']} parça, kilitli={rep['locked_piece_count']}, "
+            f"boş blok={rep['empty_block_count']} -> {out_path}"
+        )
+        context.scene.easymold_wizard_short_status = msg[:160]
+        self.report({'INFO' if rep['locked_piece_count'] == 0 else 'WARNING'}, msg)
+        return {'FINISHED'}
+
+
 class EASYMOLD_OT_build_silicone_mother_mold(bpy.types.Operator):
     """Seçili model için 2 aşamalı çıkarılabilirlik analiziyle Silikon Kalıp + 2 Parça Mother Mold Dış Kabuğu oluştur."""
     bl_idname = "object.easymold_build_silicone_mother_mold"
@@ -2816,6 +2989,9 @@ classes = (
     EASYMOLD_OT_auto_revise_mold,
     EASYMOLD_OT_auto_repair_mold,
     EASYMOLD_OT_usability_test,
+    EASYMOLD_OT_copy_qa_report,
+    EASYMOLD_OT_save_qa_report_txt,
+    EASYMOLD_OT_autofix_locked_parts,
     EASYMOLD_OT_apply_recommendation,
     EASYMOLD_OT_restore_mold_version,
     EASYMOLD_OT_draft_add_axis_cut,
@@ -2824,6 +3000,8 @@ classes = (
     EASYMOLD_OT_optimize_min_demoldable,
     EASYMOLD_OT_generate_adaptive_regional,
     EASYMOLD_OT_paint_anatomical_regions,
+    EASYMOLD_OT_plan_parting_candidates,
+    EASYMOLD_OT_export_failure_diagnostics,
     EASYMOLD_OT_generate_regional_freeform_mold,
     EASYMOLD_OT_freeform_cut_selected_piece,
     EASYMOLD_OT_draft_prototype_test,
