@@ -877,11 +877,19 @@ def _make_active(obj):
 
 
 def delete_collection(coll):
+    if coll is None:
+        return
+    for ch in list(coll.children):
+        delete_collection(ch)
     for obj in list(coll.objects):
-        mesh = obj.data
+        data = obj.data
+        otype = obj.type
         bpy.data.objects.remove(obj, do_unlink=True)
-        if mesh is not None and mesh.users == 0:
-            bpy.data.meshes.remove(mesh)
+        if data is not None and data.users == 0:
+            if otype == 'MESH' and isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+            elif otype in ('FONT', 'CURVE') and isinstance(data, bpy.types.Curve):
+                bpy.data.curves.remove(data)
     bpy.data.collections.remove(coll)
 
 

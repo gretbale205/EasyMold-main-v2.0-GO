@@ -69,17 +69,24 @@ def set_view_mode(
                 sp.overlay.show_wireframes = False
         if scene is not None and _SAVED_SHADING_KEY in scene:
             del scene[_SAVED_SHADING_KEY]
-        # Restore solid display on mold pieces
-        coll = amo.resolve_mold_group(context=ctx)
-        if coll is not None:
-            for p in amo.get_group_pieces(coll):
-                p.display_type = 'TEXTURED'
-                p.show_wire = False
+        # Restore solid display on ALL mold pieces (active group + any 30-mold gallery pieces!)
+        target_objs = list(amo.get_group_pieces(amo.resolve_mold_group(context=ctx))) if amo.resolve_mold_group(context=ctx) is not None else []
+        for obj in bpy.data.objects:
+            if obj.type == "MESH" and (obj.get("easymold_role") in ("mold_piece", "silicone_insert") or obj.get("easymold_obj_role") == "MOLD_PART"):
+                if obj not in target_objs:
+                    target_objs.append(obj)
+        for p in target_objs:
+            p.display_type = 'TEXTURED'
+            p.show_wire = False
+            if hasattr(p, "show_all_edges"):
+                p.show_all_edges = False
         if scene is not None:
             scene["easymold_active_view_mode"] = "NORMAL"
         return {"ok": True, "mode": "NORMAL", "spaces_updated": len(spaces), "summary_tr": "Görünüm normale döndürüldü."}
 
-    # Apply requested inspection mode
+    # Apply requested inspection mode (NORMAL, XRAY, MESH/EDGES, WIREFRAME, XRAY_MESH)
+    if m == "EDGES":
+        m = "MESH"
     for sp in spaces:
         if m == "XRAY":
             sp.shading.type = 'SOLID'
@@ -90,6 +97,8 @@ def set_view_mode(
             sp.shading.type = 'SOLID'
             sp.shading.show_xray = False
             sp.overlay.show_wireframes = True
+            if hasattr(sp.overlay, "wireframe_threshold"):
+                sp.overlay.wireframe_threshold = 1.0
         elif m == "WIREFRAME":
             sp.shading.type = 'WIREFRAME'
             sp.shading.show_xray_wireframe = True
@@ -98,20 +107,31 @@ def set_view_mode(
             sp.shading.show_xray = True
             sp.shading.xray_alpha = max(0.05, min(0.95, float(xray_alpha)))
             sp.overlay.show_wireframes = True
+            if hasattr(sp.overlay, "wireframe_threshold"):
+                sp.overlay.wireframe_threshold = 1.0
 
-    # Also set per-piece display attributes so even headless/object-level inspection reflects mode!
-    coll = amo.resolve_mold_group(context=ctx)
-    if coll is not None:
-        for p in amo.get_group_pieces(coll):
-            if m == "WIREFRAME":
-                p.display_type = 'WIRE'
-                p.show_wire = True
-            elif m in ("MESH", "XRAY_MESH"):
-                p.display_type = 'SOLID'
-                p.show_wire = True
-            else:
-                p.display_type = 'SOLID'
-                p.show_wire = False
+    # Also set per-piece display attributes across active group + all gallery mold pieces!
+    target_objs = list(amo.get_group_pieces(amo.resolve_mold_group(context=ctx))) if amo.resolve_mold_group(context=ctx) is not None else []
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and (obj.get("easymold_role") in ("mold_piece", "silicone_insert") or obj.get("easymold_obj_role") == "MOLD_PART"):
+            if obj not in target_objs:
+                target_objs.append(obj)
+    for p in target_objs:
+        if m == "WIREFRAME":
+            p.display_type = 'WIRE'
+            p.show_wire = True
+            if hasattr(p, "show_all_edges"):
+                p.show_all_edges = True
+        elif m in ("MESH", "XRAY_MESH"):
+            p.display_type = 'SOLID'
+            p.show_wire = True
+            if hasattr(p, "show_all_edges"):
+                p.show_all_edges = True
+        else:
+            p.display_type = 'SOLID'
+            p.show_wire = False
+            if hasattr(p, "show_all_edges"):
+                p.show_all_edges = False
 
     if scene is not None:
         scene["easymold_active_view_mode"] = m

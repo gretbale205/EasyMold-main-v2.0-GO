@@ -82,19 +82,32 @@ def add_cut_tool(
     angle_deg: float = 35.0,
     symmetric: bool = True,
     offset_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    at_cursor: bool = False,
     context: Any = None,
 ) -> Dict[str, Any]:
-    """Add an independent editable cut plane tool (optionally with its mirrored symmetric twin)."""
+    """Add an independent editable cut plane tool (optionally with its mirrored symmetric twin)
+    centered on the SELECTED mold / piece (or 3D Cursor when `at_cursor=True`)!
+    """
     coll = _ensure_cut_coll()
     existing = list_cut_tools()
     idx = len(existing) + 1
     name = f"{CUT_TOOL_PREFIX}{idx:02d}"
 
-    # Determine center and span from active mold group or real source
+    # Determine center, span & target mold UUID from selected piece(s) / active mold group / real source
     ctx = context if context is not None else bpy.context
     real_src = amo.resolve_real_source(ctx, source)
     mold_coll = amo.resolve_mold_group(context=ctx, source=real_src)
-    ref_objs = amo.get_group_pieces(mold_coll) if mold_coll is not None else ([real_src] if real_src is not None else [])
+    sel_mold_pcs = [
+        o for o in (getattr(ctx, "selected_objects", []) or [])
+        if o is not None and o.type == "MESH" and (
+            o.get("easymold_role") in ("mold_piece", "mother_mold")
+            or o.get("easymold_obj_role") == "MOLD_PART"
+            or o.get("easymold_is_piece", False)
+        )
+    ]
+    ref_objs = sel_mold_pcs if sel_mold_pcs else (
+        amo.get_group_pieces(mold_coll) if mold_coll is not None else ([real_src] if real_src is not None else [])
+    )
     if ref_objs:
         xs, ys, zs = [], [], []
         for o in ref_objs:
@@ -106,8 +119,13 @@ def add_cut_tool(
         center = Vector((0.0, 0.0, 0.0))
         span = 100.0
 
-    origin = center + Vector(offset_mm)
+    if at_cursor and getattr(ctx, "scene", None) is not None and getattr(ctx.scene, "cursor", None) is not None:
+        origin = ctx.scene.cursor.location.copy() + Vector(offset_mm)
+    else:
+        origin = center + Vector(offset_mm)
     normal = _plane_normal_from_axis_angle(axis, angle_deg)
+    target_gid = str(mold_coll.get(amo.GROUP_UUID_PROP, "")) if mold_coll is not None else ""
+    target_cname = mold_coll.name if mold_coll is not None else ""
 
     obj = bpy.data.objects.new(name, _make_plane_wire_mesh(name, span))
     _orient_plane_obj(obj, origin, normal)
@@ -117,6 +135,10 @@ def add_cut_tool(
     obj["easymold_cut_angle_deg"] = float(angle_deg)
     obj["easymold_cut_symmetric"] = bool(symmetric)
     obj["easymold_cut_center"] = (float(center.x), float(center.y), float(center.z))
+    if target_gid:
+        obj["easymold_target_group_uuid"] = target_gid
+    if target_cname:
+        obj["easymold_target_collection"] = target_cname
     coll.objects.link(obj)
 
     created = [obj.name]
@@ -137,15 +159,22 @@ def add_cut_tool(
             m_obj.display_type = 'WIRE'
             m_obj.hide_render = True
             m_obj["easymold_cut_parent"] = name
+            if target_gid:
+                m_obj["easymold_target_group_uuid"] = target_gid
+            if target_cname:
+                m_obj["easymold_target_collection"] = target_cname
             coll.objects.link(m_obj)
             created.append(m_obj.name)
 
+    loc_tag = " (3B İmleç)" if at_cursor else (f" ({target_cname})" if target_cname else "")
     return {
         "ok": True,
         "tool_name": name,
         "created": created,
+        "target_collection": target_cname,
+        "target_group_uuid": target_gid,
         "total_tools": len(list_cut_tools()),
-        "summary_tr": f"Simetrik kesim aracı eklendi: {name} (eksen={axis}, açı={angle_deg:.0f}°, simetrik={symmetric}).",
+        "summary_tr": f"Kesim düzlemi eklendi: {name}{loc_tag} (eksen={axis}, açı={angle_deg:.0f}°, simetrik={symmetric}).",
     }
 
 
@@ -731,10 +760,19 @@ def apply_cut_tools_to_mold(
     remove_tools_after: bool = False,
     sync_hardware: bool = True,
 ) -> Dict[str, Any]:
-    """Apply all active cut tools (and symmetric mirrors) onto existing mold pieces (supports re-cutting!)."""
+    """Apply all active cut tools (and symmetric mirrors) onto the selected/targeted mold pieces (supports re-cutting!)."""
     cut_coll = bpy.data.collections.get(CUT_COLL_NAME)
     if cut_coll is None or len(cut_coll.objects) == 0:
-        return {"ok": False, "piece_count": 0, "summary_tr": "Uygulanacak kesim düzlemi yok (önce Simetrik Kesim ekleyin)."}
+        return {"ok": False, "piece_count": 0, "summary_tr": "Uygulanacak kesim düzlemi yok (önce +X/+Y/+Z veya Simetrik Kesim ekleyin)."}
+
+    # Honor target mold group stamped onto selected/active cut tools (e.g., gallery slot #14!)
+    eff_gid = group_uuid
+    if not eff_gid:
+        ctx = context if context is not None else bpy.context
+        for cand_o in [getattr(ctx, "active_object", None)] + list(getattr(ctx, "selected_objects", []) or []) + list(cut_coll.objects):
+            if cand_o is not None and cand_o.get("easymold_target_group_uuid"):
+                eff_gid = str(cand_o.get("easymold_target_group_uuid"))
+                break
 
     planes: List[parting_line_engine.CutPlaneSpec] = []
     for tool in sorted(cut_coll.objects, key=lambda o: o.name):
@@ -743,7 +781,7 @@ def apply_cut_tools_to_mold(
         planes.append(parting_line_engine.CutPlaneSpec(origin=origin, normal=normal, label=tool.name))
 
     res = apply_plane_specs_to_mold(
-        planes, context=context, source=source, group_uuid=group_uuid, sync_hardware=sync_hardware
+        planes, context=context, source=source, group_uuid=eff_gid, sync_hardware=sync_hardware
     )
     if res.get("ok") and remove_tools_after:
         clear_cut_tools()

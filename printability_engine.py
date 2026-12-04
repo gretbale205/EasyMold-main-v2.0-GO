@@ -260,3 +260,68 @@ def validate_all_printability(
         check_printability(p, printer_settings=printer_settings, wall_report=wall_report, fastening_report=fastening_report)
         for p in valid_parts
     ]
+
+
+def plan_assembly_verified_oversize_split(
+    part: Any,
+    build_volume_mm: Tuple[float, float, float] = (256.0, 256.0, 256.0),
+    *,
+    min_seam_flange_mm: float = 14.0,
+) -> Dict[str, Any]:
+    """EasyMold v8.0 Phase 6 — Assembly-Verified Oversize Build-Volume Split Planner:
+    Evaluates whether a piece exceeding `build_volume_mm` (e.g. >256mm Bambu bed) can be cleanly
+    split into sub-pieces that STILL fit the bed AND retain >= `min_seam_flange_mm` solid flange
+    width for secondary alignment pins & clamping bolts!
+    """
+    pname = getattr(part, "name", "NONE") if part is not None else "NONE"
+    if part is None or getattr(part, "type", None) != "MESH" or len(part.data.vertices) < 4:
+        return {"ok": False, "part_name": pname, "needs_split": False, "split_feasible": False, "summary_tr": "Geçersiz parça."}
+
+    bbox = _world_bbox_size_mm(part)
+    bv = (float(build_volume_mm[0]), float(build_volume_mm[1]), float(build_volume_mm[2]))
+    exceed_ratios = [bbox[k] / max(bv[k], 1.0) for k in range(3)]
+    max_ratio = max(exceed_ratios)
+    if max_ratio <= 1.0 + 1e-6:
+        return {
+            "ok": True,
+            "part_name": pname,
+            "needs_split": False,
+            "split_feasible": True,
+            "bbox_mm": [round(x, 2) for x in bbox],
+            "build_volume_mm": [round(x, 2) for x in bv],
+            "summary_tr": f"{pname} ({bbox[0]:.1f}x{bbox[1]:.1f}x{bbox[2]:.1f} mm) tabla sınırına sığıyor — bölme gerekmez.",
+        }
+
+    # Split along the axis with the highest excess ratio
+    ax_idx = max(range(3), key=lambda k: exceed_ratios[k])
+    ax_names = ("X", "Y", "Z")
+    n_segments = max(2, int(math.ceil(bbox[ax_idx] / max(bv[ax_idx] - 4.0, 20.0))))
+    other_dims = [bbox[k] for k in range(3) if k != ax_idx]
+    seam_min_span = min(other_dims)
+    seam_max_span = max(other_dims)
+    # Require enough cross-section span on the split face to host >= 2 alignment pins + bolts
+    split_feasible = (seam_min_span >= float(min_seam_flange_mm)) and (seam_max_span >= float(min_seam_flange_mm) * 2.0)
+
+    sub_len = bbox[ax_idx] / float(n_segments)
+    sub_bbox = list(bbox)
+    sub_bbox[ax_idx] = sub_len
+    sub_fits = all(sub_bbox[k] <= bv[k] + 1e-6 for k in range(3))
+
+    return {
+        "ok": True,
+        "part_name": pname,
+        "needs_split": True,
+        "split_feasible": bool(split_feasible and sub_fits),
+        "recommended_split_axis": ax_names[ax_idx],
+        "recommended_segments": n_segments,
+        "bbox_mm": [round(x, 2) for x in bbox],
+        "sub_piece_bbox_mm": [round(x, 2) for x in sub_bbox],
+        "build_volume_mm": [round(x, 2) for x in bv],
+        "seam_span_mm": [round(seam_min_span, 2), round(seam_max_span, 2)],
+        "min_seam_flange_mm": float(min_seam_flange_mm),
+        "summary_tr": (
+            f"{pname} ({bbox[0]:.1f}x{bbox[1]:.1f}x{bbox[2]:.1f} mm) {ax_names[ax_idx]} ekseninde "
+            f"{n_segments} parçaya bölünebilir (alt boyut {sub_bbox[0]:.1f}x{sub_bbox[1]:.1f}x{sub_bbox[2]:.1f} mm, "
+            f"pim/cıvata flanşı={'UYGUN' if split_feasible else 'YETERSİZ'})"
+        ),
+    }

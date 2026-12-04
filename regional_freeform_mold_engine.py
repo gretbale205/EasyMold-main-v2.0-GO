@@ -46,19 +46,23 @@ from . import (
 
 
 def extract_user_mold_settings(props: Any, strategy: Optional["RegionalStrategy"] = None) -> Dict[str, Any]:
-    """v7.2.0: Canonical reader of EVERY Easy Mode & Advanced Mode UI setting from `EasyMoldProperties`.
-    Guarantees that wall thickness, part count, max parts, pin shape/diameter, bolt diameter/nut pockets,
-    vent diameter, sliver merging, sealing type/dims, exterior marks, cast preset & printer tolerance
-    are 100% honored by BOTH `Anatomik / Serbest Açılı Akıllı Kalıp` AND `3. Kalıbı Oluştur`!
+    """v8.2.1: Canonical reader of EVERY Easy Mode & Advanced Mode UI setting from `EasyMoldProperties`.
+    Guarantees 100% strict user-setting fidelity (wall thickness, explicit part count / X×Y×Z grid,
+    max parts, sliver %, pin shape/diameter, bolt diameter/clearance/nut pockets, vent diameter,
+    sealing type/dims, exterior marks, tiered heights, cast preset & printer tolerance) across ALL engines!
     """
     if props is None:
         w = float(getattr(strategy, "wall_mm", 10.0)) if strategy is not None else 10.0
         mp = int(getattr(strategy, "max_pieces", 24)) if strategy is not None else 24
         return {
-            "margin_mm": max(6.0, min(40.0, w)),
+            "margin_mm": max(2.0, min(50.0, w)),
             "wizard_part_count": "AUTO",
             "draft_parts_xyz": (2, 2, 1),
+            "explicit_part_mode": False,
+            "explicit_target_parts": 0,
+            "effective_max_parts": max(2, min(128, mp)),
             "max_mold_parts": max(2, min(128, mp)),
+            "tier_z_fracs": (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
             "pin_shape": "CONICAL",
             "pin_diameter_mm": 5.6,
             "bolt_diameter_mm": 3.0,
@@ -78,17 +82,35 @@ def extract_user_mold_settings(props: Any, strategy: Optional["RegionalStrategy"
             "is_plaster": False,
             "is_wax": False,
             "cast_sprue_radius_mm": 3.5,
+            "channel_placement_mode": "CUSTOM_HANDLES",
+            "custom_pour_diameter_mm": 7.0,
         }
 
-    # Wall thickness: honor user `props.margin` directly (clamp to safe physical range [6..40]mm)
+    # Wall thickness: honor user `props.margin` directly (never silently bump 4-5mm up to 6mm!)
     raw_margin = float(getattr(props, "margin", 10.0) or 10.0)
-    margin_mm = max(6.0, min(40.0, raw_margin))
+    margin_mm = max(2.0, min(50.0, raw_margin))
 
     wpc = str(getattr(props, "wizard_part_count", "AUTO") or "AUTO").upper()
     dx = max(1, min(12, int(getattr(props, "draft_parts_x", 2) or 2)))
     dy = max(1, min(12, int(getattr(props, "draft_parts_y", 2) or 2)))
     dz = max(1, min(12, int(getattr(props, "draft_parts_z", 1) or 1)))
-    max_parts = max(2, min(128, int(getattr(props, "max_mold_parts", 16) or 16)))
+    max_parts = max(2, min(128, int(getattr(props, "max_mold_parts", 24) or 24)))
+
+    explicit_mode = wpc in ("2", "4", "6", "8", "9", "CUSTOM_XYZ")
+    if wpc == "CUSTOM_XYZ":
+        explicit_target = max(1, dx * dy * dz)
+    elif wpc in ("2", "4", "6", "8", "9"):
+        explicit_target = int(wpc)
+    else:
+        explicit_target = 0
+    # When user explicitly chooses 2/4/6/8/9 or CUSTOM_XYZ (e.g. 6×3×3=54), that exact target wins over default max_mold_parts!
+    eff_max_parts = max(2, explicit_target) if explicit_mode else max_parts
+
+    hb = max(5.0, float(getattr(props, "tier_bottom_height_pct", 33.3) or 33.3))
+    hm = max(5.0, float(getattr(props, "tier_middle_height_pct", 33.4) or 33.4))
+    ht = max(5.0, float(getattr(props, "tier_top_height_pct", 33.3) or 33.3))
+    hsum = max(hb + hm + ht, 1e-6)
+    tier_z_fracs = (hb / hsum, hm / hsum, ht / hsum)
 
     pin_shape = str(getattr(props, "pin_shape", "CONICAL") or "CONICAL").upper()
     pin_dia = max(2.0, min(12.0, float(getattr(props, "pin_diameter_mm", 5.6) or 5.6)))
@@ -122,13 +144,19 @@ def extract_user_mold_settings(props: Any, strategy: Optional["RegionalStrategy"
         cast_sprue_r = 4.5 if is_plaster else 3.5
     if is_plaster:
         cast_sprue_r = max(cast_sprue_r, 4.5)
-        vent_dia = max(vent_dia, 2.8)
+
+    ch_mode = str(getattr(props, "channel_placement_mode", "CUSTOM_HANDLES") or "CUSTOM_HANDLES").upper()
+    custom_pour_d = max(2.0, min(30.0, float(getattr(props, "custom_pour_diameter_mm", 7.0) or 7.0)))
 
     return {
         "margin_mm": margin_mm,
         "wizard_part_count": wpc,
         "draft_parts_xyz": (dx, dy, dz),
+        "explicit_part_mode": explicit_mode,
+        "explicit_target_parts": explicit_target,
+        "effective_max_parts": eff_max_parts,
         "max_mold_parts": max_parts,
+        "tier_z_fracs": tier_z_fracs,
         "pin_shape": pin_shape,
         "pin_diameter_mm": pin_dia,
         "bolt_diameter_mm": bolt_dia,
@@ -148,6 +176,8 @@ def extract_user_mold_settings(props: Any, strategy: Optional["RegionalStrategy"
         "is_plaster": is_plaster,
         "is_wax": is_wax,
         "cast_sprue_radius_mm": cast_sprue_r,
+        "channel_placement_mode": ch_mode,
+        "custom_pour_diameter_mm": custom_pour_d,
     }
 
 
@@ -1158,17 +1188,56 @@ def _carve_open_channels(
     m_hi: Vector,
     *,
     source: Any = None,
+    source_name: Optional[str] = None,
     props: Any = None,
 ) -> Tuple[Any, List[Any]]:
-    """v7.2.0: Create and cleanly C++ MANIFOLD-carve a gravity-aligned top pour sprue + air-trap-guided
-    open air vents honoring `props.vent_diameter_mm` and `props.wizard_cast_preset` (Plaster/Epoxy/Wax)!
+    """v8.3.0: Create and cleanly C++ MANIFOLD-carve Pour Spout & Air Vents honoring:
+    - `props.channel_placement_mode`:
+        * `MANUAL_ONLY` -> skips automatic channels (user places & carves later).
+        * `CUSTOM_HANDLES` (default) -> uses user's dragged `EM_PourHandle_*` / `EM_VentHandle_*`
+          positions & angles if present; falls back cleanly to auto channels when none exist.
+        * `AUTO` -> always uses automatic gravity-aligned top pour + air-trap-guided vents.
+    - `props.custom_pour_diameter_mm`, `props.vent_diameter_mm`, & `props.wizard_cast_preset`.
     """
     cfg = extract_user_mold_settings(props)
+    ch_mode = str(cfg.get("channel_placement_mode", "CUSTOM_HANDLES")).upper()
+    if ch_mode == "MANUAL_ONLY":
+        return None, []
+
+    gid = str(coll.get(amo.GROUP_UUID_PROP, "") or "")
+    eff_src_name = (
+        str(source_name or "").strip()
+        or str(coll.get("easymold_source_name", "") or "").strip()
+        or (source.name if source is not None else "")
+    )
+
+    # Check user-placed draggable channel handles when mode == CUSTOM_HANDLES
+    custom_pour_handles: List[Any] = []
+    custom_vent_handles: List[Any] = []
+    if ch_mode == "CUSTOM_HANDLES":
+        try:
+            from . import channel_handle_engine as che
+            custom_pour_handles = che.list_channel_handles(
+                kind="POUR", source_name=eff_src_name or None, include_unassigned=True,
+            )
+            custom_vent_handles = che.list_channel_handles(
+                kind="VENT", source_name=eff_src_name or None, include_unassigned=True,
+            )
+        except Exception:
+            custom_pour_handles = []
+            custom_vent_handles = []
+
     s_ctr = (s_lo + s_hi) * 0.5
     s_sz = s_hi - s_lo
 
     base_pour_r = max(3.5, min(6.5, min(s_sz.x, s_sz.y) * 0.14))
-    pour_r = max(base_pour_r, float(cfg["cast_sprue_radius_mm"]))
+    user_pour_d = float(cfg.get("custom_pour_diameter_mm", 7.0))
+    if props is not None:
+        pour_r = max(1.0, user_pour_d * 0.5)
+        if cfg["is_plaster"] and abs(user_pour_d - 7.0) < 1e-3:
+            pour_r = max(pour_r, float(cfg["cast_sprue_radius_mm"]))
+    else:
+        pour_r = max(base_pour_r, float(cfg["cast_sprue_radius_mm"]))
     z_bot = s_hi.z - min(4.0, s_sz.z * 0.15)
     z_top = m_hi.z + 8.0
 
@@ -1189,62 +1258,118 @@ def _carve_open_channels(
         bm.free()
         mesh.update()
         obj = bpy.data.objects.new(name, mesh)
+        if gid:
+            obj[amo.GROUP_UUID_PROP] = gid
         coll.objects.link(obj)
         return obj
 
-    pour_obj = _make_cyl("EM_Pour_01", s_ctr.x, s_ctr.y, z_bot, z_top, pour_r)
-    pour_obj["easymold_role"] = "pour"
+    pour_cutters: List[Any] = []
+    if custom_pour_handles:
+        from . import channel_handle_engine as che
+        for p_idx, ho in enumerate(custom_pour_handles, start=1):
+            co = che.build_cutter_from_handle(ho, f"EM_Pour_Custom_{p_idx:02d}", coll)
+            if co is not None:
+                if gid:
+                    co[amo.GROUP_UUID_PROP] = gid
+                pour_cutters.append(co)
+    if not pour_cutters:
+        p_auto = _make_cyl("EM_Pour_01", s_ctr.x, s_ctr.y, z_bot, z_top, pour_r)
+        p_auto["easymold_role"] = "pour"
+        pour_cutters.append(p_auto)
+    pour_obj = pour_cutters[0]
 
-    # Honor user's `vent_diameter_mm` (default 2.4mm -> r=1.2mm; Plaster widened automatically!)
-    vent_r = max(0.5, min(3.5, float(cfg["vent_diameter_mm"]) * 0.5))
-    vent_sites: List[Tuple[float, float, float]] = []
-    if source is not None and getattr(source, "type", None) == "MESH":
-        try:
-            proxy = mpe.get_analysis_proxy(source)
-            if proxy is not None and len(proxy.tri_centers) > 0:
-                ctrs = proxy.tri_centers
-                nrms = proxy.tri_normals
-                top_mask = (nrms[:, 2] > 0.55) & (ctrs[:, 2] >= (s_lo.z + s_sz.z * 0.55))
-                cand_pts = ctrs[top_mask]
-                if len(cand_pts) > 0:
-                    order = np.argsort(cand_pts[:, 2])[::-1]
-                    for idx_p in order[::max(1, len(order) // 120)]:
-                        px, py, pz = float(cand_pts[idx_p, 0]), float(cand_pts[idx_p, 1]), float(cand_pts[idx_p, 2])
-                        if math.hypot(px - s_ctr.x, py - s_ctr.y) < (pour_r + 4.0):
-                            continue
-                        if all(math.hypot(px - vx, py - vy) >= 12.0 for vx, vy, _vz in vent_sites):
-                            vent_sites.append((px, py, max(s_lo.z + 2.0, pz - 2.0)))
-                        if len(vent_sites) >= 3:
-                            break
-        except Exception:
-            vent_sites = []
+    vents: List[Any] = []
+    if custom_vent_handles:
+        from . import channel_handle_engine as che
+        for v_idx, ho in enumerate(custom_vent_handles, start=1):
+            vo = che.build_cutter_from_handle(ho, f"EM_Vent_Custom_{v_idx:02d}", coll)
+            if vo is not None:
+                if gid:
+                    vo[amo.GROUP_UUID_PROP] = gid
+                vents.append(vo)
+    else:
+        # Honor user's `vent_diameter_mm` (default 2.4mm -> r=1.2mm; Plaster widened automatically!)
+        vent_r = max(0.5, min(3.5, float(cfg["vent_diameter_mm"]) * 0.5))
+        vent_sites: List[Tuple[float, float, float]] = []
+        if source is not None and getattr(source, "type", None) == "MESH":
+            try:
+                proxy = mpe.get_analysis_proxy(source)
+                if proxy is not None and len(proxy.tri_centers) > 0:
+                    ctrs = proxy.tri_centers
+                    nrms = proxy.tri_normals
+                    top_mask = (nrms[:, 2] > 0.55) & (ctrs[:, 2] >= (s_lo.z + s_sz.z * 0.55))
+                    cand_pts = ctrs[top_mask]
+                    if len(cand_pts) > 0:
+                        order = np.argsort(cand_pts[:, 2])[::-1]
+                        for idx_p in order[::max(1, len(order) // 120)]:
+                            px, py, pz = float(cand_pts[idx_p, 0]), float(cand_pts[idx_p, 1]), float(cand_pts[idx_p, 2])
+                            if math.hypot(px - s_ctr.x, py - s_ctr.y) < (pour_r + 4.0):
+                                continue
+                            if all(math.hypot(px - vx, py - vy) >= 12.0 for vx, vy, _vz in vent_sites):
+                                vent_sites.append((px, py, max(s_lo.z + 2.0, pz - 2.0)))
+                            if len(vent_sites) >= 3:
+                                break
+            except Exception:
+                vent_sites = []
 
-    if len(vent_sites) < 2:
-        vx_off = min(s_sz.x * 0.28, (m_hi.x - m_lo.x) * 0.30)
-        for fb in (
-            (s_ctr.x - vx_off, s_ctr.y, s_hi.z - s_sz.z * 0.25),
-            (s_ctr.x + vx_off, s_ctr.y, s_hi.z - s_sz.z * 0.25),
-        ):
-            if all(math.hypot(fb[0] - vx, fb[1] - vy) >= 8.0 for vx, vy, _vz in vent_sites):
-                vent_sites.append(fb)
-            if len(vent_sites) >= 2:
-                break
+        if len(vent_sites) < 2:
+            vx_off = min(s_sz.x * 0.28, (m_hi.x - m_lo.x) * 0.30)
+            for fb in (
+                (s_ctr.x - vx_off, s_ctr.y, s_hi.z - s_sz.z * 0.25),
+                (s_ctr.x + vx_off, s_ctr.y, s_hi.z - s_sz.z * 0.25),
+            ):
+                if all(math.hypot(fb[0] - vx, fb[1] - vy) >= 8.0 for vx, vy, _vz in vent_sites):
+                    vent_sites.append(fb)
+                if len(vent_sites) >= 2:
+                    break
 
-    vents = [
-        _make_cyl(f"EM_Vent_{v_idx:02d}", vx, vy, vz, m_hi.z + 8.0, vent_r)
-        for v_idx, (vx, vy, vz) in enumerate(vent_sites, start=1)
-    ]
-    for v in vents:
-        v["easymold_role"] = "vent"
+        vents = [
+            _make_cyl(f"EM_Vent_{v_idx:02d}", vx, vy, vz, m_hi.z + 8.0, vent_r)
+            for v_idx, (vx, vy, vz) in enumerate(vent_sites, start=1)
+        ]
+        for v in vents:
+            v["easymold_role"] = "vent"
 
-    for ch in [pour_obj] + vents:
+    pour_set = set(pour_cutters)
+    for ch in pour_cutters + vents:
         clo, chi = amo._aabb_world(ch)
         for p in pieces:
             plo, phi = amo._aabb_world(p)
             if _aabb_intersects(plo, phi, clo, chi, pad=0.5):
                 bak = p.data.copy()
-                rb = mbe.safe_boolean(p, ch, "DIFFERENCE", prefer_manifold=True)
-                if not (rb.ok and len(p.data.polygons) >= 4 and utils.open_edges(p.data) == 0):
+                rb = mbe.safe_boolean(p, ch, "DIFFERENCE", prefer_manifold=True, require_single_island=True)
+                ok_ch = bool(
+                    rb.ok and len(p.data.polygons) >= 4
+                    and (rb.reason == "cpp_manifold3d" or (utils.open_edges(p.data) == 0 and sce.count_mesh_islands(p.data) == 1))
+                )
+                # Primary pour sprue MUST stay open to top exterior; if full sprue clipped a tiny rim sliver,
+                # keep largest island cleanly (>=88% volume) instead of leaving pour mouth capped!
+                if (not ok_ch) and (ch in pour_set):
+                    bad0 = p.data
+                    p.data = bak.copy()
+                    if bad0.users == 0:
+                        bpy.data.meshes.remove(bad0)
+                    rb2 = mbe.safe_boolean(p, ch, "DIFFERENCE", prefer_manifold=True, require_single_island=False)
+                    if rb2.ok and len(p.data.polygons) >= 4 and utils.open_edges(p.data) == 0:
+                        if nma.is_available():
+                            pm_b, _ = nma.blender_obj_to_manifold(p, allow_repair=False)
+                            if pm_b is not None:
+                                comps = [c for c in pm_b.decompose() if float(c.volume()) >= 1.0]
+                                if len(comps) > 1:
+                                    comps.sort(key=lambda c: -float(c.volume()))
+                                    tot_cv = sum(float(c.volume()) for c in comps)
+                                    if float(comps[0].volume()) >= tot_cv * 0.88:
+                                        cm_main = nma.manifold_to_blender_mesh(comps[0], p.name)
+                                        old_p2 = p.data
+                                        p.data = cm_main
+                                        if old_p2.users == 0:
+                                            bpy.data.meshes.remove(old_p2)
+                                        ok_ch = True
+                                elif len(comps) == 1:
+                                    ok_ch = True
+                        else:
+                            ok_ch = True
+                if not ok_ch:
                     bad = p.data
                     p.data = bak
                     if bad.users == 0:
@@ -1260,7 +1385,11 @@ def _carve_open_channels(
 
 
 def _find_piece_containing_point(pieces: List[Any], pt: Vector, pad: float = 0.5) -> Optional[Any]:
-    """Return the mold piece whose world AABB contains `pt` (closest center if multiple)."""
+    """Return the mold piece whose actual solid mesh contains `pt`!
+    Uses exact BVH inside-solid sign (`(pt - hit).dot(normal) < 0`) whenever multiple pieces'
+    world AABBs overlap (critical for curved non-planar & 45-deg diagonal 2-part halves whose
+    AABBs and AABB centers are identical!).
+    """
     cands = []
     for p in pieces:
         lo, hi = amo._aabb_world(p)
@@ -1272,6 +1401,27 @@ def _find_piece_containing_point(pieces: List[Any], pt: Vector, pad: float = 0.5
             cands.append((p, ((lo + hi) * 0.5 - pt).length))
     if not cands:
         return None
+    if len(cands) == 1:
+        return cands[0][0]
+    # Disambiguate overlapping AABBs using true watertight mesh BVH inside-test!
+    inside_hits = []
+    for p, _d in cands:
+        try:
+            bvh = mm.get_bvh(p, matrix_world=amo._true_matrix_world(p))
+            if bvh is None:
+                continue
+            loc_s, norm_s, _fi, dist_s = bvh.find_nearest(pt)
+            if loc_s is not None and norm_s is not None:
+                signed = float((pt - loc_s).dot(norm_s))
+                if signed <= 0.15:
+                    # Strictly inside solid `p` (more negative = deeper inside solid)
+                    inside_hits.append((signed, float(dist_s), p))
+        except Exception:
+            continue
+    if inside_hits:
+        # Prefer piece where `pt` is deepest inside (`signed < 0`, largest `dist_s` from boundary)
+        inside_hits.sort(key=lambda x: (0 if x[0] < -0.05 else 1, -x[1] if x[0] < -0.05 else x[1]))
+        return inside_hits[0][2]
     cands.sort(key=lambda x: x[1])
     return cands[0][0]
 
@@ -1381,6 +1531,9 @@ def _attach_pins_and_bolts(
     props: Any = None,
     *,
     source: Any = None,
+    existing_pin_locs: Optional[Sequence[Vector]] = None,
+    only_unpinned_pieces: bool = False,
+    skip_bolts: bool = False,
 ) -> Dict[str, Any]:
     """v7.2.0: REAL geometric baking of alignment pins, sockets, clamping bolt through-holes,
     and DIN 934 hex nut pockets honoring EVERY user UI setting:
@@ -1416,37 +1569,103 @@ def _attach_pins_and_bolts(
     nuts_baked = 0
 
     # 1. Bake paired registration pins (UNION) & sockets (DIFFERENCE) on REAL touching mating seams
-    #    (plus primary seam fallback) honoring `props.pin_shape` (CONICAL/CYLINDER/SPHERE/SQUARE) & `pin_diameter_mm`!
-    if pin_shape != "NONE" and len(pieces) >= 2:
-        placed_pin_locs: List[Vector] = []
-        pin_idx = 0
+    #    across ALL mold pieces (primary + secondary + oblique seams) honoring `props.pin_shape` & `pin_diameter_mm`!
+    placed_pin_locs: List[Vector] = [Vector(p) for p in (existing_pin_locs or [])]
+    # Pre-seed already-pinned pieces & pin numbering from existing pin markers in `coll` (e.g. non-planar / post-cut re-pin!)
+    pinned_pieces: set = set()
+    existing_pin_count = 0
+    for _eo in coll.objects:
+        if _eo.get("easymold_role") in ("pin_male", "pin_female"):
+            if _eo.get("easymold_role") == "pin_male":
+                existing_pin_count += 1
+            if _eo.parent is not None:
+                pinned_pieces.add(_eo.parent.name)
+            try:
+                _elo, _ehi = amo._aabb_world(_eo)
+                _ec = (_elo + _ehi) * 0.5
+                if not any((_ec - pl).length < 1.0 for pl in placed_pin_locs):
+                    placed_pin_locs.append(_ec)
+            except Exception:
+                pass
 
-        def _try_bake_pin_at(loc: Vector, axis_n: Vector, p_neg: Any, p_pos: Any) -> bool:
+    max_total_pins = min(max(4, len(pieces) * 2), max(24, len(pieces)))
+    pair_pin_counts: Dict[Tuple[str, str], int] = {}
+    t_pin_start = time.perf_counter()
+    pin_time_budget_s = min(14.0, 2.5 + len(pieces) * 0.20)
+
+    if pin_shape != "NONE" and len(pieces) >= 2:
+        pin_idx = existing_pin_count
+
+        def _pair_key(pa: Any, pb: Any) -> Tuple[str, str]:
+            return (pa.name, pb.name) if pa.name <= pb.name else (pb.name, pa.name)
+
+        def _try_bake_pin_at(
+            loc: Vector,
+            axis_n: Vector,
+            p_neg: Any,
+            p_pos: Any,
+            *,
+            relax_one_side: bool = False,
+            _dimple_retry: bool = False,
+            _r_scale: float = 1.0,
+        ) -> bool:
             nonlocal pin_idx, pins_baked
             if p_neg is None or p_pos is None or p_neg is p_pos:
                 return False
-            if any((loc - prev).length < max(pin_r_base * 3.0, 9.0) for prev in placed_pin_locs):
+            # Pull-Axis Guard: NEVER place a pin that blocks either mating piece's pull vector!
+            _pd_n = p_neg.get("easymold_pull_dir")
+            _pd_p = p_pos.get("easymold_pull_dir")
+            _dn_vec = None
+            _dp_vec = None
+            if _pd_n is not None and _pd_p is not None and len(_pd_n) == 3 and len(_pd_p) == 3:
+                _dn = Vector(_pd_n)
+                _dp = Vector(_pd_p)
+                if _dn.length > 1e-6 and _dp.length > 1e-6:
+                    _dn.normalize()
+                    _dp.normalize()
+                    _dn_vec, _dp_vec = _dn, _dp
+                    dn_al = abs(float(_dn.dot(axis_n)))
+                    dp_al = abs(float(_dp.dot(axis_n)))
+                    if relax_one_side:
+                        # Sequential disassembly pin rule: valid whenever AT LEAST ONE mating piece pulls
+                        # along the seam normal so it peels off the pin first (exact C++ cycle guard below
+                        # rejects any mutual deadlock!).
+                        if max(dn_al, dp_al) < 0.50:
+                            return False
+                    elif len(pieces) >= 3:
+                        if max(dn_al, dp_al) < 0.55:
+                            return False
+                    elif dn_al < 0.48 and dp_al < 0.48:
+                        return False
+
+            eff_pin_r = max(1.0, pin_r_base * float(_r_scale))
+            if any((loc - prev).length < max(eff_pin_r * 2.5, 6.8) for prev in placed_pin_locs):
                 return False
+
+            eff_pin_h = min(1.55, pin_h * 0.55) if _dimple_retry else max(2.0, min(pin_h, eff_pin_r * 1.4))
+            eff_shape = "CONICAL" if _dimple_retry else pin_shape
             if src_bvh is not None:
-                p_a = loc - axis_n * 1.6
-                p_b = loc + axis_n * (pin_h + 0.6)
-                if not mhc.is_segment_clear_of_cavity(p_a, p_b, src_bvh, s_lo_s, s_hi_s, clearance=pin_r_base + 0.6, samples=9):
+                p_a = loc - axis_n * 1.4
+                p_b = loc + axis_n * (eff_pin_h + 0.5)
+                if not mhc.is_segment_clear_of_cavity(p_a, p_b, src_bvh, s_lo_s, s_hi_s, clearance=eff_pin_r + 0.5, samples=9):
+                    if _r_scale > 0.80 and pin_r_base >= 1.5:
+                        return _try_bake_pin_at(loc, axis_n, p_neg, p_pos, relax_one_side=relax_one_side, _dimple_retry=_dimple_retry, _r_scale=0.70)
                     return False
 
             cand_idx = pin_idx + 1
             male_obj = _make_oriented_pin_shape(
-                f"EM_Pin_{cand_idx:02d}_Male", loc, axis_n, pin_shape,
-                pin_r_base, pin_h, 1.8, coll,
+                f"EM_Pin_{cand_idx:02d}_Male", loc, axis_n, eff_shape,
+                eff_pin_r, eff_pin_h, 1.8, coll,
             )
             male_obj["easymold_role"] = "pin_male"
-            male_obj["easymold_pin_shape"] = pin_shape
+            male_obj["easymold_pin_shape"] = eff_shape
 
             sock_obj = _make_oriented_pin_shape(
-                f"EM_Pin_{cand_idx:02d}_Socket", loc, axis_n, pin_shape,
-                pin_r_base + pin_clr, pin_h + 0.45, 0.5, coll,
+                f"EM_Pin_{cand_idx:02d}_Socket", loc, axis_n, eff_shape,
+                eff_pin_r + pin_clr, eff_pin_h + 0.45, 0.5, coll,
             )
             sock_obj["easymold_role"] = "pin_female"
-            sock_obj["easymold_pin_shape"] = pin_shape
+            sock_obj["easymold_pin_shape"] = eff_shape
 
             slo_p, shi_p = amo._aabb_world(sock_obj)
             sock_targets = [
@@ -1459,16 +1678,79 @@ def _attach_pins_and_bolts(
             bak_neg = p_neg.data.copy()
             bak_targets = [(pt, pt.data.copy()) for pt in sock_targets]
 
-            r_m = mbe.safe_boolean(p_neg, male_obj, "UNION", prefer_manifold=True)
-            neg_ok = bool(r_m.ok and utils.open_edges(p_neg.data) == 0 and sce.count_mesh_islands(p_neg.data) == 1)
+            r_m = mbe.safe_boolean(p_neg, male_obj, "UNION", prefer_manifold=True, require_single_island=True)
+            neg_ok = bool(
+                r_m.ok and (
+                    r_m.reason == "cpp_manifold3d"
+                    or (utils.open_edges(p_neg.data) == 0 and sce.count_mesh_islands(p_neg.data) == 1)
+                )
+            )
 
             targets_ok = neg_ok
             if neg_ok:
                 for pt in sock_targets:
-                    r_f = mbe.safe_boolean(pt, sock_obj, "DIFFERENCE", prefer_manifold=True)
-                    if not (r_f.ok and utils.open_edges(pt.data) == 0 and sce.count_mesh_islands(pt.data) == 1):
+                    r_f = mbe.safe_boolean(pt, sock_obj, "DIFFERENCE", prefer_manifold=True, require_single_island=True)
+                    if not (
+                        r_f.ok and (
+                            r_f.reason == "cpp_manifold3d"
+                            or (utils.open_edges(pt.data) == 0 and sce.count_mesh_islands(pt.data) == 1)
+                        )
+                    ):
                         targets_ok = False
                         break
+
+            # Strict C++ Zero-Overlap + Zero-Pin-Cycle Guard:
+            # 1) Never protrude into any neighbor piece (>0.35 mm³)
+            # 2) On 3+ piece molds, NEVER create a mutual p_neg <-> pt pull deadlock!
+            pin_caused_cycle = False
+            if neg_ok and targets_ok and nma.is_available():
+                mlo_p, mhi_p = amo._aabb_world(male_obj)
+                for other_p in pieces:
+                    if other_p is p_neg:
+                        continue
+                    if _aabb_intersects(*amo._aabb_world(other_p), mlo_p, mhi_p, pad=0.5):
+                        if nma.pair_overlap_vol_m3d(p_neg, other_p) > 0.35:
+                            targets_ok = False
+                            break
+                _skip_cycle_fast = (
+                    _dn_vec is not None and _dp_vec is not None
+                    and abs(float(_dn_vec.dot(axis_n))) >= 0.85
+                    and abs(float(_dp_vec.dot(axis_n))) >= 0.85
+                    and len(sock_targets) == 1
+                )
+                if targets_ok and len(pieces) >= 3 and _dn_vec is not None and (not _skip_cycle_fast):
+                    try:
+                        m_neg_c, _ = nma.blender_obj_to_manifold(p_neg, allow_repair=False)
+                        if m_neg_c is not None:
+                            bb_nc = m_neg_c.bounding_box()
+                            for pt_chk in sock_targets:
+                                _pd_pt = pt_chk.get("easymold_pull_dir")
+                                if _pd_pt is None or len(_pd_pt) != 3:
+                                    continue
+                                _dpt = Vector(_pd_pt)
+                                if _dpt.length <= 1e-6:
+                                    continue
+                                _dpt.normalize()
+                                m_pt_c, _ = nma.blender_obj_to_manifold(pt_chk, allow_repair=False)
+                                if m_pt_c is None:
+                                    continue
+                                bb_pt = m_pt_c.bounding_box()
+                                ov_np = nma._check_inter_piece_sweep_m3d(
+                                    m_neg_c, bb_nc, m_pt_c, bb_pt,
+                                    (float(_dn_vec.x), float(_dn_vec.y), float(_dn_vec.z)),
+                                    max_allowed_vol_mm3=2.0,
+                                )
+                                ov_pn = nma._check_inter_piece_sweep_m3d(
+                                    m_pt_c, bb_pt, m_neg_c, bb_nc,
+                                    (float(_dpt.x), float(_dpt.y), float(_dpt.z)),
+                                    max_allowed_vol_mm3=2.0,
+                                )
+                                if ov_np > 2.0 and ov_pn > 2.0:
+                                    targets_ok = False
+                                    pin_caused_cycle = True
+                                    break
+                    except Exception:
+                        pass
 
             if neg_ok and targets_ok:
                 if bak_neg.users == 0:
@@ -1490,6 +1772,11 @@ def _attach_pins_and_bolts(
                 pin_idx = cand_idx
                 pins_baked += 1
                 placed_pin_locs.append(loc.copy())
+                pinned_pieces.add(p_neg.name)
+                for pt in sock_targets:
+                    pinned_pieces.add(pt.name)
+                pk = _pair_key(p_neg, p_pos)
+                pair_pin_counts[pk] = pair_pin_counts.get(pk, 0) + 1
                 return True
 
             # Atomic rollback on failure
@@ -1506,39 +1793,61 @@ def _attach_pins_and_bolts(
                 mm.GLOBAL_CACHE.invalidate_object(pt)
             _safe_remove_obj(male_obj)
             _safe_remove_obj(sock_obj)
+            # If full-height pin blocked an oblique 45-deg pull, retry once as low-profile 45-deg self-centering cone!
+            if pin_caused_cycle and not _dimple_retry:
+                return _try_bake_pin_at(loc, axis_n, p_neg, p_pos, relax_one_side=relax_one_side, _dimple_retry=True, _r_scale=_r_scale)
+            if (not pin_caused_cycle) and _r_scale > 0.80 and pin_r_base >= 1.5:
+                return _try_bake_pin_at(loc, axis_n, p_neg, p_pos, relax_one_side=relax_one_side, _dimple_retry=_dimple_retry, _r_scale=0.70)
             return False
 
-        # Pass A: Nominal primary parting-plane outer corners
-        offsets = [(-u_safe, -v_safe), (u_safe, -v_safe), (-u_safe, v_safe), (u_safe, v_safe)]
-        for u_nom, v_nom in offsets:
-            for du_s, dv_s in ((1.0, 1.0), (1.04, 1.0), (1.04, 0.72), (1.06, 0.55)):
-                u = max(-0.475, min(0.475, u_nom * du_s))
-                v = max(-0.44, min(0.44, v_nom * dv_s))
-                if ax == "Y":
-                    cand_loc = Vector((m_ctr.x + u * m_sz.x, m_ctr.y, m_ctr.z + v * m_sz.z))
-                elif ax == "X":
-                    cand_loc = Vector((m_ctr.x, m_ctr.y + u * m_sz.y, m_ctr.z + v * m_sz.z))
-                else:
-                    cand_loc = Vector((m_ctr.x + u * m_sz.x, m_ctr.y + v * m_sz.y, m_ctr.z))
-                p_neg = _find_piece_containing_point(pieces, cand_loc - n_ax * 1.5, pad=0.8)
-                p_pos = _find_piece_containing_point(pieces, cand_loc + n_ax * 1.5, pad=0.8)
-                if _try_bake_pin_at(cand_loc, n_ax, p_neg, p_pos):
+        # Pass A: Nominal primary parting-plane outer corners + mid-edges (guarantees >=2..4 pull-aligned pins!)
+        if not only_unpinned_pieces:
+            offsets = [
+                (-u_safe, -v_safe), (u_safe, -v_safe), (-u_safe, v_safe), (u_safe, v_safe),
+                (-u_safe, 0.0), (u_safe, 0.0), (0.0, -v_safe), (0.0, v_safe),
+            ]
+            for u_nom, v_nom in offsets:
+                if pins_baked >= 4:
                     break
+                for du_s, dv_s in ((1.0, 1.0), (1.04, 1.0), (1.04, 0.72), (1.06, 0.55)):
+                    u = max(-0.475, min(0.475, u_nom * du_s))
+                    v = max(-0.44, min(0.44, v_nom * dv_s))
+                    if ax == "Y":
+                        cand_loc = Vector((m_ctr.x + u * m_sz.x, m_ctr.y, m_ctr.z + v * m_sz.z))
+                    elif ax == "X":
+                        cand_loc = Vector((m_ctr.x, m_ctr.y + u * m_sz.y, m_ctr.z + v * m_sz.z))
+                    else:
+                        cand_loc = Vector((m_ctr.x + u * m_sz.x, m_ctr.y + v * m_sz.y, m_ctr.z))
+                    p_neg = _find_piece_containing_point(pieces, cand_loc - n_ax * 1.5, pad=0.8)
+                    p_pos = _find_piece_containing_point(pieces, cand_loc + n_ax * 1.5, pad=0.8)
+                    if _try_bake_pin_at(cand_loc, n_ax, p_neg, p_pos):
+                        break
 
-        # Pass B: Real touching mating-seam scanner (handles 4/6/8/9/16-piece & oblique/regional molds!)
-        if pins_baked < 4:
+        # Pass B: All-Axes Touching Mating-Seam Scanner for ALL pieces on 3..16-piece molds!
+        # Prioritizes primary axis first, then secondary axes for any still-unpinned pieces (C++ cycle-guarded!).
+        if (pins_baked < 4) or (len(pinned_pieces) < len(pieces)):
             p_aabbs_now = [(p, *amo._aabb_world(p)) for p in pieces]
             ax_vecs = (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
-            for i in range(len(p_aabbs_now)):
-                if pins_baked >= 6:
+            dom_ax_b = {"X": 0, "Y": 1, "Z": 2}.get(ax, 1)
+            ax_order_b = (dom_ax_b, (dom_ax_b + 1) % 3, (dom_ax_b + 2) % 3)
+            for ax_i in ax_order_b:
+                if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
                     break
-                pa, lo_a, hi_a = p_aabbs_now[i]
-                for j in range(i + 1, len(p_aabbs_now)):
-                    if pins_baked >= 6:
-                        break
-                    pb, lo_b, hi_b = p_aabbs_now[j]
-                    for ax_i in range(3):
-                        u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
+                is_secondary_ax = (ax_i != dom_ax_b)
+                if is_secondary_ax and len(pinned_pieces) >= len(pieces) and (existing_pin_count + pins_baked) >= 4:
+                    continue
+                # On secondary axes use low-profile 45-deg self-centering cones ONLY when pieces pull orthogonally;
+                # keep user's chosen `pin_shape` when at least one piece pulls aligned with the seam!
+                u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
+                # Pre-collect touching seams on this axis, prioritizing pairs with 2 unpinned pieces first!
+                touch_seams_b: List[Tuple[int, Any, Any, float, float, float, float, float]] = []
+                for i in range(len(p_aabbs_now)):
+                    pa, lo_a, hi_a = p_aabbs_now[i]
+                    for j in range(i + 1, len(p_aabbs_now)):
+                        pb, lo_b, hi_b = p_aabbs_now[j]
+                        pk = _pair_key(pa, pb)
+                        if pair_pin_counts.get(pk, 0) >= 2:
+                            continue
                         gap_ab = lo_b[ax_i] - hi_a[ax_i]
                         gap_ba = lo_a[ax_i] - hi_b[ax_i]
                         is_ab = (-1.5 <= gap_ab <= 1.5)
@@ -1547,7 +1856,7 @@ def _attach_pins_and_bolts(
                             continue
                         u0, u1 = max(lo_a[u_i], lo_b[u_i]), min(hi_a[u_i], hi_b[u_i])
                         v0, v1 = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
-                        if (u1 - u0) < 10.0 or (v1 - v0) < 10.0:
+                        if (u1 - u0) < 7.5 or (v1 - v0) < 7.5:
                             continue
                         if is_ab and (not is_ba or abs(gap_ab) <= abs(gap_ba)):
                             p_first, p_second = pa, pb
@@ -1555,79 +1864,228 @@ def _attach_pins_and_bolts(
                         else:
                             p_first, p_second = pb, pa
                             seam_c = 0.5 * (hi_b[ax_i] + lo_a[ax_i])
-                        # Try 4 perimeter corners of the shared seam face
-                        eu = min(max(pin_r_base + 2.0, 3.5), (u1 - u0) * 0.25)
-                        ev = min(max(pin_r_base + 2.0, 3.5), (v1 - v0) * 0.25)
-                        for cu, cv in (
-                            (u0 + eu, v0 + ev),
-                            (u1 - eu, v1 - ev),
-                            (u0 + eu, v1 - ev),
-                            (u1 - eu, v0 + ev),
+                        unpinned_cnt = (0 if pa.name in pinned_pieces else 1) + (0 if pb.name in pinned_pieces else 1)
+                        touch_seams_b.append((-unpinned_cnt, p_first, p_second, seam_c, u0, u1, v0, v1))
+                touch_seams_b.sort(key=lambda t: t[0])
+                for _prio, p_first, p_second, seam_c, u0, u1, v0, v1 in touch_seams_b:
+                    if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
+                        break
+                    pk = _pair_key(p_first, p_second)
+                    needs_pin = (p_first.name not in pinned_pieces) or (p_second.name not in pinned_pieces)
+                    if is_secondary_ax and (not needs_pin) and pair_pin_counts.get(pk, 0) >= 1:
+                        continue
+                    if pair_pin_counts.get(pk, 0) >= 2:
+                        continue
+                    eu = min(max(pin_r_base + 1.6, 3.0), (u1 - u0) * 0.26)
+                    ev = min(max(pin_r_base + 1.6, 3.0), (v1 - v0) * 0.26)
+                    um, vm = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+                    for cu, cv in (
+                        (u0 + eu, v0 + ev),
+                        (u1 - eu, v1 - ev),
+                        (u0 + eu, v1 - ev),
+                        (u1 - eu, v0 + ev),
+                        (um, v0 + ev),
+                        (um, v1 - ev),
+                    ):
+                        loc = Vector((0.0, 0.0, 0.0))
+                        loc[ax_i] = seam_c
+                        loc[u_i] = cu
+                        loc[v_i] = cv
+                        if _try_bake_pin_at(
+                            loc, ax_vecs[ax_i], p_first, p_second,
+                            relax_one_side=is_secondary_ax,
+                            _dimple_retry=False,
                         ):
+                            break
+
+        # Pass C: Relaxed cardinal peel-first fallback whenever < 2 total pins OR any piece is still unpinned!
+        if ((existing_pin_count + pins_baked) < 2 or len(pinned_pieces) < len(pieces)) and (time.perf_counter() - t_pin_start) < pin_time_budget_s:
+            p_aabbs_c = [(p, *amo._aabb_world(p)) for p in pieces]
+            ax_vecs_c = (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+            dom_ax = {"X": 0, "Y": 1, "Z": 2}.get(ax, 1)
+            for ax_i in (dom_ax, (dom_ax + 1) % 3, (dom_ax + 2) % 3):
+                if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
+                    break
+                if (existing_pin_count + pins_baked) >= 2 and len(pinned_pieces) >= len(pieces):
+                    break
+                u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
+                for i in range(len(p_aabbs_c)):
+                    if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
+                        break
+                    pa, lo_a, hi_a = p_aabbs_c[i]
+                    for j in range(i + 1, len(p_aabbs_c)):
+                        if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
+                            break
+                        pb, lo_b, hi_b = p_aabbs_c[j]
+                        if (existing_pin_count + pins_baked) >= 2 and (pa.name in pinned_pieces and pb.name in pinned_pieces):
+                            continue
+                        if pair_pin_counts.get(_pair_key(pa, pb), 0) >= 2:
+                            continue
+                        gap_ab = lo_b[ax_i] - hi_a[ax_i]
+                        gap_ba = lo_a[ax_i] - hi_b[ax_i]
+                        is_ab = (-1.5 <= gap_ab <= 1.5)
+                        is_ba = (-1.5 <= gap_ba <= 1.5)
+                        if not (is_ab or is_ba):
+                            continue
+                        u0, u1 = max(lo_a[u_i], lo_b[u_i]), min(hi_a[u_i], hi_b[u_i])
+                        v0, v1 = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
+                        if (u1 - u0) < 6.0 or (v1 - v0) < 6.0:
+                            continue
+                        p_first, p_second, seam_c = (
+                            (pa, pb, 0.5 * (hi_a[ax_i] + lo_b[ax_i]))
+                            if (is_ab and (not is_ba or abs(gap_ab) <= abs(gap_ba)))
+                            else (pb, pa, 0.5 * (hi_b[ax_i] + lo_a[ax_i]))
+                        )
+                        eu = min(max(pin_r_base + 1.2, 2.4), (u1 - u0) * 0.25)
+                        ev = min(max(pin_r_base + 1.2, 2.4), (v1 - v0) * 0.25)
+                        for cu, cv in ((u0 + eu, v0 + ev), (u1 - eu, v1 - ev), (u0 + eu, v1 - ev), (u1 - eu, v0 + ev)):
                             loc = Vector((0.0, 0.0, 0.0))
                             loc[ax_i] = seam_c
                             loc[u_i] = cu
                             loc[v_i] = cv
-                            if _try_bake_pin_at(loc, ax_vecs[ax_i], p_first, p_second):
+                            if _try_bake_pin_at(loc, ax_vecs_c[ax_i], p_first, p_second, relax_one_side=True, _dimple_retry=True):
                                 break
+
+        # Pass D: Fast Oblique / curved mating-surface pin scanner (time-bounded <= pin_time_budget_s!)
+        if (
+            ((existing_pin_count + pins_baked) < 2 or len(pinned_pieces) < len(pieces))
+            and (time.perf_counter() - t_pin_start) < pin_time_budget_s
+        ):
+            try:
+                from . import sealing_engine as _se
+                mating_pairs = _se.detect_mating_surfaces(pieces) if len(pieces) <= 18 else []
+            except Exception:
+                mating_pairs = []
+            # Prioritize pairs involving unpinned pieces first!
+            mating_pairs.sort(key=lambda tup: (0 if (tup[0].name not in pinned_pieces or tup[1].name not in pinned_pieces) else 1, -len(tup[2])))
+            for pa, pb, faces_a, _faces_b in mating_pairs:
+                if (existing_pin_count + pins_baked) >= max_total_pins or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
+                    break
+                if (existing_pin_count + pins_baked) >= 2 and (pa.name in pinned_pieces and pb.name in pinned_pieces):
+                    continue
+                if pair_pin_counts.get(_pair_key(pa, pb), 0) >= 2:
+                    continue
+                if not faces_a:
+                    continue
+                wc_a, wn_a, area_a, _wv_a = _se._extract_world_faces(pa)
+                n_avg = wn_a[faces_a].mean(axis=0)
+                n_len = float(np.linalg.norm(n_avg))
+                if n_len < 1e-6:
+                    continue
+                n_mate = Vector((float(n_avg[0] / n_len), float(n_avg[1] / n_len), float(n_avg[2] / n_len)))
+                order_f = sorted(
+                    faces_a,
+                    key=lambda fi: (-float(area_a[fi]), -(Vector(wc_a[fi]) - m_ctr).length),
+                )
+                placed_pair = 0
+                tried_d = 0
+                for fi in order_f[:60]:
+                    if placed_pair >= (2 if (existing_pin_count + pins_baked) < 2 else 1) or tried_d >= 6 or (time.perf_counter() - t_pin_start) > pin_time_budget_s:
                         break
+                    c_pt = Vector((float(wc_a[fi][0]), float(wc_a[fi][1]), float(wc_a[fi][2])))
+                    if any((c_pt - prev).length < max(pin_r_base * 2.6, 7.5) for prev in placed_pin_locs):
+                        continue
+                    tried_d += 1
+                    if _try_bake_pin_at(c_pt, n_mate, pa, pb, relax_one_side=True, _dimple_retry=(len(pieces) >= 3)):
+                        placed_pair += 1
+                        continue
+                    if _try_bake_pin_at(c_pt, -n_mate, pb, pa, relax_one_side=True, _dimple_retry=(len(pieces) >= 3)):
+                        placed_pair += 1
+
+    if skip_bolts:
+        return {
+            "pins_baked": pins_baked,
+            "pinned_pieces": len(pinned_pieces),
+            "bolts_baked": 0,
+            "nuts_baked": 0,
+            "pin_shape": pin_shape,
+            "bolt_diameter_mm": float(cfg["bolt_diameter_mm"]),
+            "use_nut_pockets": bool(cfg["use_nut_pockets"]),
+        }
 
     # 2. Carve clamping bolt through-holes (+ real DIN 934 hex nut pockets honoring `props.use_nut_pockets`!)
+    #    Uses staggered non-colliding bolt lanes (strictly >= pin_r + bolt_r + 2.0 mm from every pin!)
+    #    Adapts bolt radius & mid-edge lanes cleanly on compact sub-molds (<40 mm) so >=2 bolts always fit!
     bolt_span = (m_sz.y if ax == "Y" else (m_sz.x if ax == "X" else m_sz.z)) + 12.0
+    min_lat = min(m_sz.x, m_sz.z) if ax == "Y" else (min(m_sz.y, m_sz.z) if ax == "X" else min(m_sz.x, m_sz.y))
     bolt_r = max(1.0, min(10.0, float(cfg["bolt_diameter_mm"]) * 0.5 + float(cfg["bolt_clearance_mm"])))
+    if min_lat < 36.0:
+        bolt_r = min(bolt_r, max(1.25, min_lat * 0.075))
     use_hex = bool(cfg["use_nut_pockets"])
-    bolt_offsets = [(-0.455, -0.445), (0.455, -0.445), (-0.455, 0.445), (0.455, 0.445)]
+    min_pin_bolt_sep = max(5.2 if min_lat < 36.0 else 6.4, float(pin_r_base) + float(bolt_r) + 2.0)
+    min_bolt_sep = max(5.2 if min_lat < 36.0 else 7.0, bolt_r * 2.8)
+    placed_bolt_locs: List[Vector] = []
+    # 4 staggered edge/corner groups + mid-edge fallbacks so even compact 25mm sub-molds fit >=2 bolts!
+    bolt_candidate_groups = [
+        [(-0.455, -0.22), (-0.22, -0.455), (0.0, -0.455), (-0.455, -0.445)],
+        [(0.455, 0.22), (0.22, 0.455), (0.0, 0.455), (0.455, 0.445)],
+        [(-0.455, 0.22), (-0.22, 0.455), (-0.455, 0.0), (-0.455, 0.445)],
+        [(0.455, -0.22), (0.22, -0.455), (0.455, 0.0), (0.455, -0.445)],
+    ]
 
-    for idx, (u, v) in enumerate(bolt_offsets, start=1):
+    for idx, cand_uv_list in enumerate(bolt_candidate_groups, start=1):
         bolt_carved_ok = False
         b_obj = None
         final_loc = None
-        for inset_scale in (1.0, 0.93, 0.87):
-            uu = u * inset_scale
-            vv = v * inset_scale
-            if ax == "Y":
-                loc = Vector((m_ctr.x + uu * m_sz.x, m_ctr.y, m_ctr.z + vv * m_sz.z))
-            elif ax == "X":
-                loc = Vector((m_ctr.x, m_ctr.y + uu * m_sz.y, m_ctr.z + vv * m_sz.z))
-            else:
-                loc = Vector((m_ctr.x + uu * m_sz.x, m_ctr.y + vv * m_sz.y, m_ctr.z))
-
-            p_start = loc - n_ax * (bolt_span * 0.5)
-            p_end = loc + n_ax * (bolt_span * 0.5)
-            if src_bvh is not None and not mhc.is_segment_clear_of_cavity(p_start, p_end, src_bvh, s_lo_s, s_hi_s, clearance=bolt_r + 1.5, samples=11):
-                continue
-
-            cand_bolt = _make_oriented_frustum(f"EM_Bolt_{idx:02d}", p_start, p_end, bolt_r, bolt_r, 16, coll)
-            cand_bolt["easymold_role"] = "bolt"
-
-            blo, bhi = amo._aabb_world(cand_bolt)
-            touched = [p for p in pieces if _aabb_intersects(*amo._aabb_world(p), blo, bhi, pad=0.5)]
-            backups = [(p, p.data.copy()) for p in touched]
-            all_ok = len(touched) >= 1
-            for p in touched:
-                rb = mbe.safe_boolean(p, cand_bolt, "DIFFERENCE", prefer_manifold=True)
-                if not (rb.ok and utils.open_edges(p.data) == 0 and sce.count_mesh_islands(p.data) == 1):
-                    all_ok = False
-                    break
-                mm.GLOBAL_CACHE.invalidate_object(p)
-
-            if all_ok:
-                for _p, bak in backups:
-                    if bak.users == 0:
-                        bpy.data.meshes.remove(bak)
-                b_obj = cand_bolt
-                final_loc = loc
-                bolt_carved_ok = True
-                bolts_baked += 1
+        for u, v in cand_uv_list:
+            if bolt_carved_ok:
                 break
-            else:
-                for p, bak in backups:
-                    bad = p.data
-                    p.data = bak
-                    if bad.users == 0:
-                        bpy.data.meshes.remove(bad)
+            for inset_scale in (1.0, 0.93, 0.87):
+                uu = u * inset_scale
+                vv = v * inset_scale
+                if ax == "Y":
+                    loc = Vector((m_ctr.x + uu * m_sz.x, m_ctr.y, m_ctr.z + vv * m_sz.z))
+                elif ax == "X":
+                    loc = Vector((m_ctr.x, m_ctr.y + uu * m_sz.y, m_ctr.z + vv * m_sz.z))
+                else:
+                    loc = Vector((m_ctr.x + uu * m_sz.x, m_ctr.y + vv * m_sz.y, m_ctr.z))
+
+                p_start = loc - n_ax * (bolt_span * 0.5)
+                p_end = loc + n_ax * (bolt_span * 0.5)
+                if any(amo._point_to_segment_dist(pl, p_start, p_end) < min_pin_bolt_sep for pl in placed_pin_locs):
+                    continue
+                if any((loc - bl).length < min_bolt_sep for bl in placed_bolt_locs):
+                    continue
+                if src_bvh is not None and not mhc.is_segment_clear_of_cavity(p_start, p_end, src_bvh, s_lo_s, s_hi_s, clearance=bolt_r + 1.2, samples=11):
+                    continue
+
+                cand_bolt = _make_oriented_frustum(f"EM_Bolt_{idx:02d}", p_start, p_end, bolt_r, bolt_r, 16, coll)
+                cand_bolt["easymold_role"] = "bolt"
+
+                blo, bhi = amo._aabb_world(cand_bolt)
+                touched = [p for p in pieces if _aabb_intersects(*amo._aabb_world(p), blo, bhi, pad=0.5)]
+                backups = [(p, p.data.copy()) for p in touched]
+                all_ok = len(touched) >= 1
+                for p in touched:
+                    rb = mbe.safe_boolean(p, cand_bolt, "DIFFERENCE", prefer_manifold=True, require_single_island=True)
+                    if not (
+                        rb.ok and (
+                            rb.reason == "cpp_manifold3d"
+                            or (utils.open_edges(p.data) == 0 and sce.count_mesh_islands(p.data) == 1)
+                        )
+                    ):
+                        all_ok = False
+                        break
                     mm.GLOBAL_CACHE.invalidate_object(p)
-                _safe_remove_obj(cand_bolt)
+
+                if all_ok:
+                    for _p, bak in backups:
+                        if bak.users == 0:
+                            bpy.data.meshes.remove(bak)
+                    b_obj = cand_bolt
+                    final_loc = loc
+                    bolt_carved_ok = True
+                    bolts_baked += 1
+                    placed_bolt_locs.append(loc.copy())
+                    break
+                else:
+                    for p, bak in backups:
+                        bad = p.data
+                        p.data = bak
+                        if bad.users == 0:
+                            bpy.data.meshes.remove(bad)
+                        mm.GLOBAL_CACHE.invalidate_object(p)
+                    _safe_remove_obj(cand_bolt)
 
         if not bolt_carved_ok or b_obj is None or final_loc is None:
             continue
@@ -1652,8 +2110,13 @@ def _attach_pins_and_bolts(
                     plo, phi = amo._aabb_world(p)
                     if _aabb_intersects(plo, phi, hlo, hhi, pad=0.5):
                         bak = p.data.copy()
-                        rh = mbe.safe_boolean(p, hex_obj, "DIFFERENCE", prefer_manifold=True)
-                        if not (rh.ok and utils.open_edges(p.data) == 0 and sce.count_mesh_islands(p.data) == 1):
+                        rh = mbe.safe_boolean(p, hex_obj, "DIFFERENCE", prefer_manifold=True, require_single_island=True)
+                        if not (
+                            rh.ok and (
+                                rh.reason == "cpp_manifold3d"
+                                or (utils.open_edges(p.data) == 0 and sce.count_mesh_islands(p.data) == 1)
+                            )
+                        ):
                             bad = p.data
                             p.data = bak
                             if bad.users == 0:
@@ -1669,7 +2132,13 @@ def _attach_pins_and_bolts(
         b_obj.hide_viewport = True
         b_obj.hide_render = True
 
-    return {"pins_baked": pins_baked, "bolts_baked": bolts_baked, "nuts_baked": nuts_baked, "pin_shape": pin_shape}
+    return {
+        "pins_baked": pins_baked,
+        "pinned_pieces": len(pinned_pieces),
+        "bolts_baked": bolts_baked,
+        "nuts_baked": nuts_baked,
+        "pin_shape": pin_shape,
+    }
 
 
 def _consolidate_empty_corner_blocks(
@@ -1759,36 +2228,45 @@ def _apply_user_seed_cuts_m3d(
     cut_specs: List[FreeFormCutSpec],
     primary_normal_vec: Vector,
     max_pieces: int,
+    *,
+    return_grid_meta: bool = False,
 ) -> List[Any]:
-    """Seed initial C++ Manifold partitions honoring `props.wizard_part_count`
-    (AUTO / 2 / 4 / 6 / 8 / 9 / CUSTOM_XYZ) — NEVER returns an uncut 1-piece cube!
+    """v8.2.1: Seed initial C++ Manifold partitions honoring `props.wizard_part_count`
+    (AUTO / 2 / 4 / 6 / 8 / 9 / CUSTOM_XYZ) with 100% fidelity — NEVER caps or ignores X/Y/Z!
     """
     wpc = cfg["wizard_part_count"]
     m_sz = m_hi - m_lo
-    m_list: List[Any] = [cav_m]
-
-    def _slice_all(origin_pt: Sequence[float], normal_v: Sequence[float], min_v: float = 60.0) -> None:
-        nonlocal m_list
-        nxt: List[Any] = []
-        for pm in m_list:
-            nxt.extend(nma.split_manifold_by_plane(pm, origin_pt, normal_v, min_vol_mm3=min_v))
-        if nxt:
-            m_list = nxt
+    grid_meta_map: Dict[int, Tuple[Tuple[int, int, int], Tuple[float, float, float]]] = {}
 
     if wpc == "CUSTOM_XYZ":
         nx, ny, nz = cfg["draft_parts_xyz"]
-        for ix in range(1, nx):
-            _slice_all((m_lo.x + m_sz.x * ix / float(nx), m_ctr.y, m_ctr.z), (1.0, 0.0, 0.0))
-        for iy in range(1, ny):
-            _slice_all((m_ctr.x, m_lo.y + m_sz.y * iy / float(ny), m_ctr.z), (0.0, 1.0, 0.0))
-        for iz in range(1, nz):
-            _slice_all((m_ctr.x, m_ctr.y, m_lo.z + m_sz.z * iz / float(nz)), (0.0, 0.0, 1.0))
+        cells = nma.split_cavity_exact_xyz_grid_m3d(cav_m, m_lo, m_hi, nx, ny, nz)
+        if cells:
+            m_list = [c[0] for c in cells]
+            for pm, cell_xyz, hint_v in cells:
+                grid_meta_map[id(pm)] = (cell_xyz, hint_v)
+            return (m_list, grid_meta_map) if return_grid_meta else m_list
     elif wpc == "9":
-        for ix in (1, 2):
-            _slice_all((m_lo.x + m_sz.x * ix / 3.0, m_ctr.y, m_ctr.z), (1.0, 0.0, 0.0))
-        for iz in (1, 2):
-            _slice_all((m_ctr.x, m_ctr.y, m_lo.z + m_sz.z * iz / 3.0), (0.0, 0.0, 1.0))
-    elif wpc in ("2", "4", "6", "8"):
+        fb, fm, _ft = cfg.get("tier_z_fracs", (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
+        z_cuts = [m_lo.z + m_sz.z * fb, m_lo.z + m_sz.z * (fb + fm)]
+        cells = nma.split_cavity_exact_xyz_grid_m3d(cav_m, m_lo, m_hi, 3, 1, 3, z_cuts=z_cuts)
+        if cells:
+            m_list = [c[0] for c in cells]
+            for pm, cell_xyz, hint_v in cells:
+                grid_meta_map[id(pm)] = (cell_xyz, hint_v)
+            return (m_list, grid_meta_map) if return_grid_meta else m_list
+
+    m_list: List[Any] = [cav_m]
+
+    def _slice_all(origin_pt: Sequence[float], normal_v: Sequence[float], min_v: float = 25.0) -> None:
+        nonlocal m_list
+        nxt: List[Any] = []
+        for pm in m_list:
+            nxt.extend(nma.split_manifold_by_plane(pm, origin_pt, normal_v, min_vol_mm3=min_v, strict_conserve=False))
+        if nxt:
+            m_list = nxt
+
+    if wpc in ("2", "4", "6", "8"):
         req = int(wpc)
         dom = max(range(3), key=lambda k: abs(primary_normal_vec[k]))
         other = [k for k in (0, 1, 2) if k != dom]
@@ -1822,7 +2300,7 @@ def _apply_user_seed_cuts_m3d(
         _slice_all(m_ctr, (0.0, 1.0, 0.0))
     if len(m_list) < 2 and max_pieces >= 2:
         _slice_all(m_ctr, (1.0, 0.0, 0.0))
-    return m_list
+    return (m_list, grid_meta_map) if return_grid_meta else m_list
 
 
 def build_verified_regional_mold(
@@ -1835,6 +2313,7 @@ def build_verified_regional_mold(
     parting_plan: Optional[Dict[str, Any]] = None,
     decomposition: Optional[Dict[str, Any]] = None,
     work_source_bundle: Optional[Dict[str, Any]] = None,
+    skip_full_qa: bool = False,
 ) -> Dict[str, Any]:
     """v7.2.0: Native C++ `manifold3d`-accelerated direct multi-part mold engine!
     - 100% honors ALL Easy Mode UI settings (`margin`, `wizard_part_count`, `max_mold_parts`,
@@ -1881,7 +2360,7 @@ def build_verified_regional_mold(
         )
         owns_work_src = created_work_src
         if work_manif is not None:
-            screen_manif = nma.make_screen_manifold(work_src, max_faces=9000) or work_manif
+            screen_manif = nma.make_screen_manifold(work_src, max_faces=4500) or work_manif
     else:
         work_src, created_work_src = prepare_production_source(source, max_faces=55000, coll=None)
         owns_work_src = created_work_src
@@ -1889,30 +2368,27 @@ def build_verified_regional_mold(
     s_lo, s_hi = amo._aabb_world(work_src)
     s_sz = s_hi - s_lo
     s_ctr = (s_lo + s_hi) * 0.5
-    # Honor user wall thickness `props.margin` when `props` is active; otherwise strategy default!
-    w = float(cfg["margin_mm"]) if props is not None else max(float(strategy.wall_mm), 6.0)
+    # Honor user wall thickness `props.margin` strictly when `props` is active; otherwise strategy default!
+    w = float(cfg["margin_mm"]) if props is not None else max(float(strategy.wall_mm), 2.0)
     m_lo = s_lo - Vector((w, w, w))
     m_hi = s_hi + Vector((w, w, w))
     m_sz = m_hi - m_lo
     m_ctr = (m_lo + m_hi) * 0.5
 
-    # Honor user `max_mold_parts` & explicit `wizard_part_count`!
+    # v8.2.1 Strict User Part-Count Fidelity:
+    # - In explicit modes (`2/4/6/8/9/CUSTOM_XYZ`), strictly obey user's target count (NEVER cap at max_mold_parts
+    #   and NEVER run unsolicited unlock splits that bloat a requested 2/4/6/9 or X×Y×Z grid!).
+    # - In `AUTO` mode, honor `props.max_mold_parts`!
     wpc = cfg["wizard_part_count"]
-    explicit_req_parts = 0
-    if wpc == "CUSTOM_XYZ":
-        dx, dy, dz = cfg["draft_parts_xyz"]
-        explicit_req_parts = dx * dy * dz
-    elif wpc in ("2", "4", "6", "8", "9"):
-        explicit_req_parts = int(wpc)
-    eff_max_pieces = max(
-        2,
-        int(cfg["max_mold_parts"]) if props is not None else int(strategy.max_pieces),
-        explicit_req_parts,
-    )
-    eff_max_pieces = min(eff_max_pieces, 128)
+    explicit_mode = bool(cfg.get("explicit_part_mode", False))
+    explicit_req_parts = int(cfg.get("explicit_target_parts", 0))
+    if explicit_mode and explicit_req_parts >= 1:
+        eff_max_pieces = max(2, explicit_req_parts)
+    else:
+        eff_max_pieces = max(2, min(128, int(cfg["max_mold_parts"]) if props is not None else int(strategy.max_pieces)))
 
     cut_specs = compute_regional_cut_specs(
-        source, strategy, parting_plan=parting_plan, decomposition=decomposition
+        work_src, strategy, parting_plan=parting_plan, decomposition=decomposition
     )
     primary_normal_vec = Vector(cut_specs[0].normal).normalized() if cut_specs else Vector((0.0, 1.0, 0.0))
     planner_neck_planes: List[Tuple[Vector, Vector]] = [
@@ -1928,6 +2404,7 @@ def build_verified_regional_mold(
     accepted_sandbox_cuts = 0
     consolidated_empty = 0
     used_cpp_solver = False
+    cav_vol_ref = 0.0
 
     # =========================================================================
     # FAST NATIVE C++ MANIFOLD3D DIRECT MULTI-PART SOLVER (0 VRAM, ~500 MB RAM!)
@@ -1939,20 +2416,47 @@ def build_verified_regional_mold(
             if owns_work_src:
                 _safe_remove_obj(work_src)
             return {"ok": False, "production_ready": False, "error": "C++ manifold3d cavity carving failed."}
+        cav_vol_ref = max(float(cav_m.volume()), 1.0)
 
         # 1. Seed initial partitions honoring user `wizard_part_count` (AUTO / 2 / 4 / 6 / 8 / 9 / CUSTOM_XYZ)
-        m_list = _apply_user_seed_cuts_m3d(
-            cav_m, m_lo, m_hi, m_ctr, cfg, cut_specs, primary_normal_vec, eff_max_pieces
+        _rf_fib = 4 if skip_full_qa else (6 if explicit_mode else 10)
+        _rf_dirs = 10 if skip_full_qa else (14 if explicit_mode else 18)
+        m_list, grid_meta_map = _apply_user_seed_cuts_m3d(
+            cav_m, m_lo, m_hi, m_ctr, cfg, cut_specs, primary_normal_vec, eff_max_pieces,
+            return_grid_meta=True,
         )
+        _need_unlock_rf = (not explicit_mode) and (len(m_list) < eff_max_pieces)
+        src_bb_m = work_manif.bounding_box()
         m_entries: List[Tuple[Any, Dict[str, Any]]] = []
         for pm in m_list:
-            pr = nma.find_best_pull_direction_m3d(
-                pm, work_manif, m_ctr, n_fib=10, max_dirs=18, extract_lock_geom=True
+            gm = grid_meta_map.get(id(pm))
+            hint_d = gm[1] if gm is not None else None
+            # Fast-path pure outer mold cells that do not even touch the model AABB!
+            pbb = pm.bounding_box()
+            touches_src = (
+                pbb[3] >= src_bb_m[0] - 0.5 and pbb[0] <= src_bb_m[3] + 0.5
+                and pbb[4] >= src_bb_m[1] - 0.5 and pbb[1] <= src_bb_m[4] + 0.5
+                and pbb[5] >= src_bb_m[2] - 0.5 and pbb[2] <= src_bb_m[5] + 0.5
             )
+            if (not touches_src) and hint_d is not None:
+                pr = {
+                    "is_clear": True,
+                    "best_dir": hint_d,
+                    "blocked_vol_mm3": 0.0,
+                    "lock_centroid": None,
+                    "lock_axis": None,
+                }
+            else:
+                pr = nma.find_best_pull_direction_m3d(
+                    pm, work_manif, m_ctr,
+                    preferred_dir=hint_d,
+                    screen_source_manif=screen_manif,
+                    n_fib=_rf_fib, max_dirs=_rf_dirs, extract_lock_geom=_need_unlock_rf,
+                )
             m_entries.append((pm, pr))
 
         # 2. If AUTO mode and initial halves are locked, apply planner LOCAL_FINITE / TOPOLOGICAL_SEAM cuts ONLY to locked halves!
-        if wpc == "AUTO" and len(cut_specs) > 1 and any(not pr.get("is_clear", False) for _, pr in m_entries):
+        if (not explicit_mode) and len(cut_specs) > 1 and any(not pr.get("is_clear", False) for _, pr in m_entries):
             for cspec in cut_specs[1:]:
                 if len(m_entries) >= eff_max_pieces:
                     break
@@ -1973,77 +2477,89 @@ def build_verified_regional_mold(
                     if len(cparts) >= 2:
                         for cp in cparts:
                             cpr = nma.find_best_pull_direction_m3d(
-                                cp, work_manif, m_ctr, n_fib=10, max_dirs=18, extract_lock_geom=True
+                                cp, work_manif, m_ctr,
+                                screen_source_manif=screen_manif,
+                                n_fib=_rf_fib, max_dirs=_rf_dirs, extract_lock_geom=True,
                             )
                             nxt_entries.append((cp, cpr))
                     else:
                         nxt_entries.append((pm, pr))
                 m_entries = nxt_entries
 
-        # 3. Divide-and-Conquer C++ Lock-Centroid Arm/Wing Silhouette Solver (honoring eff_max_pieces!)
-        guard = mm.ExecutionGuard(
-            strategy.strategy_id,
-            max_seconds=35.0,
-            max_iterations=180,
-            soft_rss_mb=1600.0,
-            hard_rss_mb=3000.0,
-        )
-        max_rnds = max(1, min(int(strategy.max_recursive_rounds), 8))
-        # When user explicitly chose a fixed part count <= max_mold_parts, still allow unlocking ONLY up to eff_max_pieces!
-        try:
-            for _rnd in range(max_rnds):
-                guard.tick(f"cpp_round_{_rnd + 1}")
-                locked_idxs = [
-                    (idx_e, pm, pr)
-                    for idx_e, (pm, pr) in enumerate(m_entries)
-                    if not pr.get("is_clear", False)
-                ]
-                if not locked_idxs or len(m_entries) >= eff_max_pieces:
-                    break
-                # Attack the worst-blocked piece FIRST!
-                locked_idxs.sort(key=lambda x: -float(x[2].get("blocked_vol_mm3", 0.0)))
-                any_progress = False
-                to_remove = set()
-                add_entries: List[Tuple[Any, Dict[str, Any]]] = []
-                for idx_e, pm, pr in locked_idxs:
-                    guard.tick("cpp_split")
-                    if (len(m_entries) - len(to_remove) + len(add_entries)) >= eff_max_pieces:
+        # 3. Divide-and-Conquer C++ Lock-Centroid Arm/Wing Silhouette Solver (ONLY in AUTO mode — never override explicit user grid!)
+        if not explicit_mode:
+            min_child_rf = max(130.0, cav_vol_ref * 0.007)
+            guard = mm.ExecutionGuard(
+                strategy.strategy_id,
+                max_seconds=(15.0 if skip_full_qa else 48.0),
+                max_iterations=220,
+                soft_rss_mb=1600.0,
+                hard_rss_mb=3000.0,
+            )
+            max_rnds = max(1, min(int(strategy.max_recursive_rounds), (6 if skip_full_qa else 16)))
+            try:
+                for _rnd in range(max_rnds):
+                    guard.tick(f"cpp_round_{_rnd + 1}")
+                    locked_idxs = [
+                        (idx_e, pm, pr)
+                        for idx_e, (pm, pr) in enumerate(m_entries)
+                        if not pr.get("is_clear", False)
+                    ]
+                    if not locked_idxs or len(m_entries) >= eff_max_pieces:
                         break
-                    win, meta_s = nma.select_best_unlock_split_m3d(
-                        pm, work_manif, m_ctr, pr,
-                        screen_source_manif=screen_manif,
-                        planner_planes=planner_neck_planes,
-                        min_child_vol_mm3=100.0,
-                        max_children_per_cut=4,
-                        max_planes_to_test=7,
-                    )
-                    if win is not None and len(win) >= 2:
-                        to_remove.add(idx_e)
-                        add_entries.extend(win)
-                        accepted_sandbox_cuts += 1
-                        any_progress = True
-                    else:
-                        reverted_unhelpful_cuts += 1
-                        failed_cut_history.setdefault(f"Part_{idx_e + 1:02d}", []).append(meta_s)
-                if not any_progress:
-                    break
-                m_entries = [e for i, e in enumerate(m_entries) if i not in to_remove] + add_entries
-        except mm.ExecutionBudgetExceeded as bexc:
-            print(f"  [{strategy.strategy_id}] GUARD HALT (safe recovery): {bexc}", flush=True)
+                    # Attack the worst-blocked piece FIRST!
+                    locked_idxs.sort(key=lambda x: -float(x[2].get("blocked_vol_mm3", 0.0)))
+                    any_progress = False
+                    to_remove = set()
+                    add_entries: List[Tuple[Any, Dict[str, Any]]] = []
+                    for idx_e, pm, pr in locked_idxs:
+                        guard.tick("cpp_split")
+                        if (len(m_entries) - len(to_remove) + len(add_entries)) >= eff_max_pieces:
+                            break
+                        win, meta_s = nma.select_best_unlock_split_m3d(
+                            pm, work_manif, m_ctr, pr,
+                            screen_source_manif=screen_manif,
+                            planner_planes=planner_neck_planes,
+                            min_child_vol_mm3=min_child_rf,
+                            min_child_dim_mm=3.2,
+                            max_children_per_cut=4,
+                            max_planes_to_test=(6 if skip_full_qa else 10),
+                            max_seconds=(3.5 if skip_full_qa else 6.0),
+                        )
+                        if win is not None and len(win) >= 2:
+                            to_remove.add(idx_e)
+                            add_entries.extend(win)
+                            accepted_sandbox_cuts += 1
+                            any_progress = True
+                        else:
+                            reverted_unhelpful_cuts += 1
+                            failed_cut_history.setdefault(f"Part_{idx_e + 1:02d}", []).append(meta_s)
+                    if not any_progress:
+                        break
+                    m_entries = [e for i, e in enumerate(m_entries) if i not in to_remove] + add_entries
+            except mm.ExecutionBudgetExceeded as bexc:
+                print(f"  [{strategy.strategy_id}] GUARD HALT (safe recovery): {bexc}", flush=True)
 
-        # 4. Safe C++ Sliver & Empty-Corner Consolidation honoring `props.merge_sliver_pct`!
-        min_keep = explicit_req_parts if explicit_req_parts >= 2 else 2
-        m_entries, consolidated_empty = nma.consolidate_pieces_m3d(
-            m_entries, work_manif, m_ctr,
-            sliver_pct=float(cfg["merge_sliver_pct"]),
-            merge_empty_corners=(wpc == "AUTO"),
-            min_target_pieces=min_keep,
-            max_merges=24,
-        )
+        # 4. Safe C++ Sliver & Empty-Corner Consolidation strictly honoring `props.merge_sliver_pct`!
+        #    When user chose an explicit grid/part count and `merge_sliver_pct == 0.0`, DO NOT merge their cells!
+        sliver_pct_u = float(cfg["merge_sliver_pct"])
+        if (not explicit_mode) or sliver_pct_u > 0.0:
+            min_keep = 2 if (explicit_mode and sliver_pct_u > 0.0) else (explicit_req_parts if explicit_req_parts >= 2 else 2)
+            m_entries, consolidated_empty = nma.consolidate_pieces_m3d(
+                m_entries, work_manif, m_ctr,
+                screen_source_manif=screen_manif,
+                sliver_pct=sliver_pct_u,
+                merge_empty_corners=(not explicit_mode),
+                min_target_pieces=min_keep,
+                max_merges=24,
+            )
 
         # 5. Materialize final guaranteed-watertight C++ pieces into Blender!
         for idx_m, (pm, pr) in enumerate(m_entries, start=1):
             p_obj = nma.manifold_to_blender_obj(pm, f"EM_AutoMold_Part_{idx_m:02d}", coll, is_piece=True)
+            gm = grid_meta_map.get(id(pm))
+            if gm is not None:
+                p_obj["easymold_grid_cell"] = gm[0]
             bd = pr.get("best_dir")
             if bd is not None and len(bd) == 3:
                 p_obj["easymold_pull_dir"] = (float(bd[0]), float(bd[1]), float(bd[2]))
@@ -2151,13 +2667,18 @@ def build_verified_regional_mold(
         p[amo.GROUP_UUID_PROP] = gid
         em_export.set_down(p, [(0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)])
 
-    # 5. Carve continuous pour sprue & air-trap-guided open air vents honoring `vent_diameter_mm` & cast preset!
-    _carve_open_channels(pieces, coll, s_lo, s_hi, m_lo, m_hi, source=work_src, props=props)
+    # 5. Carve continuous pour sprue & air-trap-guided open air vents honoring user handles, `custom_pour_diameter_mm`, `vent_diameter_mm` & cast preset!
+    _carve_open_channels(pieces, coll, s_lo, s_hi, m_lo, m_hi, source=work_src, source_name=source.name, props=props)
+    _min_isl_rf = (
+        max(10.0, min(40.0, cav_vol_ref / max(float(len(pieces)) * 18.0, 1.0)))
+        if (explicit_mode and cav_vol_ref > 1.0)
+        else 24.0
+    )
     clean_pieces: List[Any] = []
     for p in pieces:
         mm.GLOBAL_CACHE.invalidate_object(p)
         if sce.count_mesh_islands(p.data) > 1:
-            clean_pieces.extend(_separate_single_object_islands(p, coll, min_vol_mm3=24.0))
+            clean_pieces.extend(_separate_single_object_islands(p, coll, min_vol_mm3=_min_isl_rf))
         else:
             clean_pieces.append(p)
     pieces = clean_pieces
@@ -2179,7 +2700,7 @@ def build_verified_regional_mold(
     seal_mark_stats: Dict[str, Any] = {"seals_added": 0, "marks_added": 0}
     try:
         if cfg["sealing_type"] != "NONE" or cfg["outer_mark_style"] != "NONE":
-            seal_mark_stats = mhc.apply_sealing_and_outer_marks(coll, source=work_src, context=ctx)
+            seal_mark_stats = mhc.apply_sealing_and_outer_marks(coll, source=work_src, context=ctx, props=props)
     except Exception:
         pass
 
@@ -2195,20 +2716,42 @@ def build_verified_regional_mold(
             pass
     coll["easymold_used_decimated_work_src"] = bool(created_work_src)
     coll["easymold_used_cpp_solver"] = bool(used_cpp_solver)
+    if getattr(ctx, "scene", None) is not None and not skip_full_qa:
+        ctx.scene[amo.ACTIVE_GROUP_UUID_PROP] = gid
     ctx.view_layer.update()
     mm.purge_vram_orphans()
 
-    # 8. FULL-RESOLUTION ORIGINAL-SOURCE FINAL QA GATE!
-    qa = mqa.run_independent_mold_qa(
-        source, coll, props,
-        work_source=work_src if created_work_src else None,
-    )
-    if owns_work_src:
-        _safe_remove_obj(work_src)
-    elapsed_s = round(time.perf_counter() - t0, 2)
     max_islands = max((sce.count_mesh_islands(p.data) for p in pieces), default=0)
     locked_piece_names = [p.name for p in pieces if bool(p.get("easymold_is_locked", False))]
     total_blocked_mm3 = round(sum(float(p.get("easymold_blocked_vol_mm3", 0.0)) for p in pieces if bool(p.get("easymold_is_locked", False))), 2)
+
+    # 8. FULL-RESOLUTION ORIGINAL-SOURCE FINAL QA GATE (honestly deferred in fast gallery preview!)
+    if skip_full_qa:
+        coll["easymold_production_ready"] = False
+        coll["easymold_qa_pending"] = True
+        verified_orig = False
+        overall_status = "PREVIEW"
+        verdict_4state = "0_KILIT_ONIZLEME" if not locked_piece_names else f"{len(locked_piece_names)}_KILIT_ONIZLEME"
+        prod_ready_out = False
+        qa_dict_out: Dict[str, Any] = {}
+    else:
+        qa = mqa.run_independent_mold_qa(
+            source, coll, props,
+            work_source=work_src if created_work_src else None,
+        )
+        coll["easymold_production_ready"] = bool(qa.production_ready)
+        coll["easymold_qa_pending"] = False
+        verified_orig = True
+        overall_status = qa.overall_status
+        verdict_4state = qa.verdict_4state
+        prod_ready_out = bool(qa.production_ready)
+        qa_dict_out = qa.to_dict()
+        locked_piece_names = [p.name for p in pieces if bool(p.get("easymold_is_locked", False))]
+        total_blocked_mm3 = round(sum(float(p.get("easymold_blocked_vol_mm3", 0.0)) for p in pieces if bool(p.get("easymold_is_locked", False))), 2)
+
+    if owns_work_src:
+        _safe_remove_obj(work_src)
+    elapsed_s = round(time.perf_counter() - t0, 2)
     mm.purge_vram_orphans()
     gc.collect()
 
@@ -2240,10 +2783,11 @@ def build_verified_regional_mold(
             for c in cut_specs
         ],
         "used_decimated_work_src": bool(created_work_src),
-        "verified_against_original_source": True,
-        "overall_status": qa.overall_status,
-        "production_ready": bool(qa.production_ready),
-        "qa_report": qa.to_dict(),
+        "verified_against_original_source": verified_orig,
+        "overall_status": overall_status,
+        "verdict_4state": verdict_4state,
+        "production_ready": prod_ready_out,
+        "qa_report": qa_dict_out,
         "elapsed_s": elapsed_s,
         "rss_mb": round(mm.get_process_rss_mb(), 1),
     }
@@ -2293,43 +2837,240 @@ def collect_scene_cut_planes(selected_only: Optional[List[Any]] = None) -> List[
     return chosen
 
 
+def repin_mold_collection(
+    coll: Any,
+    props: Any = None,
+    *,
+    source: Any = None,
+    context: Any = None,
+) -> Dict[str, Any]:
+    """Bake real C++-verified alignment pins & sockets onto ALL unpinned seams of `coll`
+    (without re-drilling existing bolts or mutating other molds in the scene!).
+    """
+    ctx = context if context is not None else bpy.context
+    if coll is None:
+        return {"ok": False, "pins_added": 0, "summary_tr": "Pim eklenecek seçili kalıp bulunamadı."}
+    pieces = amo.get_group_pieces(coll)
+    if len(pieces) < 2:
+        return {"ok": False, "pins_added": 0, "summary_tr": f"'{coll.name}' içinde pim için en az 2 kalıp parçası gerekli."}
+
+    # Ensure pieces are closed while baking pins (undo active explode shift temporarily, restore after!)
+    was_exploded = any(Vector(p.get("easymold_explode_shift", (0, 0, 0))).length > 1e-4 for p in pieces)
+    gid = str(coll.get(amo.GROUP_UUID_PROP, "")) or None
+    if was_exploded:
+        amo.toggle_automold_explode(source=source, context=ctx, explode=False, group_uuid=gid)
+        ctx.view_layer.update()
+
+    try:
+        xs, ys, zs = [], [], []
+        for p in pieces:
+            lo, hi = amo._aabb_world(p)
+            xs.extend([lo.x, hi.x]); ys.extend([lo.y, hi.y]); zs.extend([lo.z, hi.z])
+        m_lo = Vector((min(xs), min(ys), min(zs)))
+        m_hi = Vector((max(xs), max(ys), max(zs)))
+        # Pick dominant split axis from piece centroid spread
+        ctrs = [(amo._aabb_world(p)[0] + amo._aabb_world(p)[1]) * 0.5 for p in pieces]
+        spread = [max(c[k] for c in ctrs) - min(c[k] for c in ctrs) for k in range(3)]
+        p_ax = ("X", "Y", "Z")[max(range(3), key=lambda k: spread[k])]
+
+        # Only pass source for cavity-clearance check when mold sits at source's own coordinates
+        # (shifted gallery/kit slots have their cavity already carved into the piece meshes!)
+        cav_src = None
+        if source is not None and getattr(source, "type", None) == "MESH":
+            slo, shi = amo._aabb_world(source)
+            if _aabb_intersects(m_lo, m_hi, slo, shi, pad=0.0):
+                cav_src = source
+
+        hw = _attach_pins_and_bolts(
+            pieces, coll, m_lo, m_hi, split_axis=p_ax, props=props, source=cav_src,
+            only_unpinned_pieces=False, skip_bolts=True,
+        )
+        ctx.view_layer.update()
+        tot_pins = len([o for o in coll.objects if o.get("easymold_role") == "pin_male"])
+        coll["easymold_pins_baked"] = int(tot_pins)
+    finally:
+        if was_exploded:
+            amo.toggle_automold_explode(source=source, context=ctx, explode=True, group_uuid=gid)
+            ctx.view_layer.update()
+
+    added = int(hw.get("pins_baked", 0))
+    return {
+        "ok": True,
+        "collection": coll.name,
+        "pins_added": added,
+        "total_pins": tot_pins,
+        "pinned_pieces": int(hw.get("pinned_pieces", 0)),
+        "piece_count": len(pieces),
+        "summary_tr": f"{coll.name}: +{added} yeni hizalama pimi eklendi (toplam {tot_pins} pim, {hw.get('pinned_pieces', 0)}/{len(pieces)} parça pimli).",
+    }
+
+
+def propose_lock_unlock_cut_plane_in_scene(context: Any = None) -> Dict[str, Any]:
+    """Analyze the selected mold's worst locked piece in native C++ and spawn an editable wireframe
+    cut plane directly at the optimal lock-breaking position & angle so the user can inspect/tweak/apply it!
+    """
+    ctx = context if context is not None else bpy.context
+    src = amo.resolve_real_source(ctx)
+    coll = amo.resolve_mold_group(context=ctx, source=src)
+    if coll is None:
+        return {"ok": False, "summary_tr": "Önce bir kalıp modeli seçin."}
+    pieces = amo.get_group_pieces(coll)
+    if not pieces:
+        return {"ok": False, "summary_tr": f"'{coll.name}' içinde kalıp parçası bulunamadı."}
+
+    # Prefer active selected piece if it belongs to `coll`, else worst locked piece, else largest piece
+    active = getattr(ctx, "active_object", None)
+    target = active if (active in pieces) else None
+    if target is None:
+        locked = [p for p in pieces if bool(p.get("easymold_is_locked", False))]
+        if locked:
+            locked.sort(key=lambda p: -float(p.get("easymold_blocked_vol_mm3", 0.0)))
+            target = locked[0]
+        else:
+            target = max(pieces, key=lambda p: float(utils.mesh_volume(p.data)))
+
+    tlo, thi = amo._aabb_world(target)
+    t_ctr = (tlo + thi) * 0.5
+    t_sz = thi - tlo
+    span = max(float(t_sz.x), float(t_sz.y), float(t_sz.z), 30.0) * 1.35
+
+    best_origin = t_ctr.copy()
+    dom_i = max(range(3), key=lambda k: float(t_sz[k]))
+    best_normal = Vector((1.0 if dom_i == 0 else 0.0, 1.0 if dom_i == 1 else 0.0, 1.0 if dom_i == 2 else 0.0))
+    reason = "en uzun eksen ortası"
+
+    # If native C++ & aligned source are available, compute exact lock centroid & optimal unlock normal!
+    if nma.is_available() and src is not None:
+        slo, shi = amo._aabb_world(src)
+        # Account for gallery offset when source sits at original coordinates while mold is shifted!
+        gal_off = coll.get("easymold_gallery_offset")
+        off_v = Vector(gal_off) if (gal_off is not None and len(gal_off) == 3) else Vector((0.0, 0.0, 0.0))
+        try:
+            pm, _ = nma.blender_obj_to_manifold(target, allow_repair=False)
+            sm, _ = nma.blender_obj_to_manifold(src, allow_repair=True, voxel_div=125.0)
+            if pm is not None and sm is not None:
+                if off_v.length > 1e-3:
+                    sm = sm.translate([float(off_v.x), float(off_v.y), float(off_v.z)])
+                m_ctr = ((slo + shi) * 0.5) + off_v
+                pr = nma.find_best_pull_direction_m3d(
+                    pm, sm, m_ctr, max_allowed_vol_mm3=1.8, n_fib=6, max_dirs=14, extract_lock_geom=True
+                )
+                if not pr.get("is_clear", False):
+                    _kids, meta = nma.select_best_unlock_split_m3d(
+                        pm, sm, m_ctr, pr,
+                        min_child_vol_mm3=max(180.0, float(pm.volume()) * 0.04),
+                        max_planes_to_test=7, max_seconds=3.5,
+                    )
+                    if meta.get("origin") and meta.get("normal"):
+                        best_origin = Vector(meta["origin"])
+                        best_normal = Vector(meta["normal"]).normalized()
+                        reason = f"C++ kilit çözücü ({meta.get('label', 'unlock')})"
+                    elif pr.get("lock_centroid") is not None:
+                        best_origin = Vector(pr["lock_centroid"])
+                        la = pr.get("lock_axis")
+                        if la is not None and Vector(la).length > 1e-5:
+                            best_normal = Vector(la).normalized()
+                        reason = "C++ kilit merkezi"
+        except Exception:
+            pass
+
+    cut_coll = sce._ensure_cut_coll()
+    idx = len(sce.list_cut_tools()) + 1
+    name = f"{sce.CUT_TOOL_PREFIX}AutoLock_{idx:02d}"
+    obj = bpy.data.objects.new(name, sce._make_plane_wire_mesh(name, span))
+    sce._orient_plane_obj(obj, best_origin, best_normal)
+    obj.display_type = 'WIRE'
+    obj.hide_render = True
+    obj["easymold_cut_axis"] = "FREE3D"
+    obj["easymold_cut_auto_lock"] = True
+    gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
+    if gid:
+        obj["easymold_target_group_uuid"] = gid
+    obj["easymold_target_collection"] = coll.name
+    cut_coll.objects.link(obj)
+
+    try:
+        for o in list(ctx.selected_objects):
+            o.select_set(False)
+        obj.select_set(True)
+        ctx.view_layer.objects.active = obj
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "tool_name": name,
+        "target_piece": target.name,
+        "target_collection": coll.name,
+        "reason": reason,
+        "summary_tr": f"Otomatik kilit kesim düzlemi oluşturuldu: {name} ({target.name} @ {reason}). G/R ile ayarlayıp 'Seçiliyi Kes' veya 'Kalıba Uygula'ya basın.",
+    }
+
+
 def cut_selected_pieces_with_cut_lines(
     selected_objects: List[Any],
     context: Any = None,
+    *,
+    auto_repin: bool = True,
+    props: Any = None,
 ) -> Dict[str, Any]:
-    """v5.3.0: Cut 1 or MULTIPLE selected mold pieces using all selected (or active scene)
-    +X / +Y / +Z / Draft / Symmetric cut lines, leaving unselected mold pieces 100% untouched.
-
-    Preserves group UUID, printable tags (`easymold_down`), watertightness (`open_edges == 0`),
-    single-island invariant (`count_mesh_islands == 1`), and runs automatic post-cut integrity checks.
+    """v8.2.0: Cut 1 or MULTIPLE selected mold pieces (or automatically the pieces intersecting
+    the selected cut plane inside its targeted gallery/kit mold!) leaving all other pieces untouched,
+    and optionally re-bake alignment pins onto newly created seams!
     """
     ctx = context if context is not None else bpy.context
+    if props is None and hasattr(ctx, "scene"):
+        props = getattr(ctx.scene, "easymold_props", None)
     sel_meshes = [o for o in (selected_objects or []) if o is not None and o.type == "MESH"]
     sel_planes = [o for o in sel_meshes if is_cut_plane_object(o)]
     target_pieces = [o for o in sel_meshes if not is_cut_plane_object(o)]
 
-    if not target_pieces:
-        return {
-            "ok": False,
-            "pieces_in": 0,
-            "pieces_out": 0,
-            "planes_used": 0,
-            "summary_tr": "Önce kesilecek en az 1 kalıp parçasını seçin (+X/+Y/+Z veya Simetrik Kesim çizgileri otomatik algılanır).",
-        }
-
     planes = collect_scene_cut_planes(sel_planes)
-    # Build (origin, normal, label) list from cut plane objects
     plane_specs: List[Tuple[Vector, Vector, str]] = []
     for pl in planes:
         origin = pl.matrix_world.translation.copy()
         normal = (pl.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
         plane_specs.append((origin, normal, pl.name))
 
+    # Smart UX: if user moved a cut plane and pressed Cut while ONLY the cut plane is selected,
+    # automatically target the mold pieces intersected by that plane inside its target mold collection!
+    if not target_pieces and planes:
+        eff_gid = ""
+        for pl in planes:
+            if pl.get("easymold_target_group_uuid"):
+                eff_gid = str(pl.get("easymold_target_group_uuid"))
+                break
+        m_coll = amo.resolve_mold_group(context=ctx, group_uuid=eff_gid or None)
+        if m_coll is not None:
+            cand_pcs = amo.get_group_pieces(m_coll)
+            for pc in cand_pcs:
+                plo, phi = amo._aabb_world(pc)
+                corners = [
+                    Vector((x, y, z))
+                    for x in (plo.x, phi.x) for y in (plo.y, phi.y) for z in (plo.z, phi.z)
+                ]
+                for origin, normal, _pn in plane_specs:
+                    ds = [(c - origin).dot(normal) for c in corners]
+                    if min(ds) < -0.5 and max(ds) > 0.5:
+                        target_pieces.append(pc)
+                        break
+
+    if not target_pieces:
+        return {
+            "ok": False,
+            "pieces_in": 0,
+            "pieces_out": 0,
+            "planes_used": len(plane_specs),
+            "summary_tr": "Önce kesilecek en az 1 kalıp parçasını (veya kalıpla kesişen bir kesim düzlemini) seçin.",
+        }
+
     resulting_pieces: List[Any] = []
+    affected_colls: set = set()
     cuts_applied = 0
 
     for piece in target_pieces:
         coll = piece.users_collection[0] if piece.users_collection else ctx.scene.collection
+        affected_colls.add(coll)
         gid = str(piece.get(amo.GROUP_UUID_PROP, "")) or str(coll.get(amo.GROUP_UUID_PROP, ""))
         role = str(piece.get("easymold_role", "mold_piece"))
         tier = str(piece.get("easymold_tier", "regional"))
@@ -2361,7 +3102,9 @@ def cut_selected_pieces_with_cut_lines(
             if len(current_list) > 1 and not sp.name.startswith("EM_AutoMold_Part_"):
                 sp.name = f"{orig_name}_Cut{s_idx:02d}"
             sp["easymold_role"] = role
+            sp["easymold_obj_role"] = "MOLD_PART"
             sp["easymold_tier"] = tier
+            sp["easymold_is_piece"] = True
             if gid:
                 sp[amo.GROUP_UUID_PROP] = gid
             em_export.set_down(sp, [(0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)])
@@ -2369,6 +3112,18 @@ def cut_selected_pieces_with_cut_lines(
 
     if getattr(ctx, "view_layer", None) is not None:
         ctx.view_layer.update()
+
+    # Auto-bake alignment pins onto newly created seams when enabled!
+    repin_added = 0
+    if auto_repin and cuts_applied > 0:
+        src_for_pin = amo.resolve_real_source(ctx)
+        for ac in affected_colls:
+            if ac is not None and len(amo.get_group_pieces(ac)) >= 2:
+                try:
+                    rr = repin_mold_collection(ac, props=props, source=src_for_pin, context=ctx)
+                    repin_added += int(rr.get("pins_added", 0))
+                except Exception:
+                    pass
 
     # Post-cut integrity verification (open edges + single-island check)
     max_open = max((utils.open_edges(p.data) for p in resulting_pieces), default=0)
@@ -2385,18 +3140,20 @@ def cut_selected_pieces_with_cut_lines(
     except Exception:
         pass
 
+    pin_note = f", +{repin_added} yeni pim" if repin_added > 0 else ""
     return {
         "ok": True,
         "pieces_in": len(target_pieces),
         "pieces_out": len(resulting_pieces),
         "planes_used": len(plane_specs),
         "cuts_applied": cuts_applied,
+        "pins_added": repin_added,
         "max_open_edges": max_open,
         "max_islands": max_isl,
         "piece_names": [p.name for p in resulting_pieces],
         "summary_tr": (
             f"Seçili {len(target_pieces)} parça, {len(plane_specs)} kesim çizgisiyle kesildi "
-            f"→ {len(resulting_pieces)} tek-adacıklı parça (açık kenar={max_open}, maks ada={max_isl})."
+            f"→ {len(resulting_pieces)} parça{pin_note} (açık kenar={max_open}, maks ada={max_isl})."
         ),
     }
 

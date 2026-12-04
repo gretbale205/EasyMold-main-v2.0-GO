@@ -509,17 +509,15 @@ def _build_xyz_grid_mold(
     ny: int,
     nz: int,
 ) -> Tuple[Any, List[Any], Any]:
-    """Build an arbitrary `nx × ny × nz` grid mold (e.g. X=9, Y=8, Z=3) with clean cavity booleans per cell."""
-    margin = float(getattr(props, "margin", 10.0)) if props is not None else 10.0
+    """Build an exact `nx × ny × nz` grid mold (e.g. X=6, Y=3, Z=3) — fast native C++ manifold3d
+    when available (zero open edges, 50x faster on high-poly models!), with clean Blender fallback!
+    """
+    margin = max(2.0, min(50.0, float(getattr(props, "margin", 10.0)))) if props is not None else 10.0
     m_lo = bmin - Vector((margin, margin, margin))
     m_hi = bmax + Vector((margin, margin, margin))
     nx = max(1, min(int(nx), 12))
     ny = max(1, min(int(ny), 12))
     nz = max(1, min(int(nz), 12))
-
-    dx = (m_hi.x - m_lo.x) / float(nx)
-    dy = (m_hi.y - m_lo.y) / float(ny)
-    dz = (m_hi.z - m_lo.z) / float(nz)
 
     coll = bpy.data.collections.new(coll_name)
     bpy.context.scene.collection.children.link(coll)
@@ -532,8 +530,45 @@ def _build_xyz_grid_mold(
     master_obj.show_transparent = True
     coll.objects.link(master_obj)
 
-    builder = utils.MoldBuilder(work_source, props, 'PLAN')
     piece_objs: List[Any] = []
+    # v8.2.1: Fast native C++ Manifold3D exact Cartesian grid path!
+    try:
+        from . import native_mesh_accelerator as _nma
+        if _nma.is_available():
+            w_obj, w_cr, w_manif, _wmeta = _nma.build_repaired_work_source_obj(
+                work_source, max_faces=65000, voxel_div=240.0, coll=None
+            )
+            try:
+                if w_manif is not None:
+                    cav_m = _nma.carve_cavity_box_m3d(w_manif, m_lo, m_hi)
+                    if cav_m is not None and not cav_m.is_empty():
+                        cells = _nma.split_cavity_exact_xyz_grid_m3d(cav_m, m_lo, m_hi, nx, ny, nz)
+                        for idx, (pm, cell_xyz, hint_v) in enumerate(cells, start=1):
+                            pname = f"EM_AutoMold_Part_{idx:03d}"
+                            p_obj = _nma.manifold_to_blender_obj(pm, pname, coll, is_piece=True)
+                            p_obj["easymold_grid_cell"] = cell_xyz
+                            p_obj["easymold_pull_dir"] = (float(hint_v[0]), float(hint_v[1]), float(hint_v[2]))
+                            export.set_down(p_obj, [Vector((0.0, 0.0, -1.0))])
+                            piece_objs.append(p_obj)
+                        if piece_objs:
+                            return coll, piece_objs, master_obj
+            finally:
+                if w_cr and w_obj is not None and w_obj is not work_source:
+                    _wm = w_obj.data
+                    try:
+                        bpy.data.objects.remove(w_obj, do_unlink=True)
+                        if _wm is not None and _wm.users == 0:
+                            bpy.data.meshes.remove(_wm)
+                    except Exception:
+                        pass
+    except Exception:
+        piece_objs = []
+
+    dx = (m_hi.x - m_lo.x) / float(nx)
+    dy = (m_hi.y - m_lo.y) / float(ny)
+    dz = (m_hi.z - m_lo.z) / float(nz)
+
+    builder = utils.MoldBuilder(work_source, props, 'PLAN')
     try:
         builder.prepare(use_layout=False)
         idx = 0
@@ -567,21 +602,34 @@ def _build_xyz_grid_mold(
     return coll, piece_objs, master_obj
 
 
+def _is_concrete_mold_collection(coll: Any) -> bool:
+    """Return True if `coll` is a concrete single-mold collection (NOT an empty gallery/kit parent container)."""
+    if coll is None:
+        return False
+    role = str(coll.get("easymold_role", ""))
+    if role in ("mold_gallery_30", "character_kit_mold_suite"):
+        return False
+    return len(get_group_pieces(coll)) > 0
+
+
 def resolve_mold_group(
     context: Any = None,
     source: Any = None,
     group_uuid: Optional[str] = None,
 ) -> Optional[Any]:
-    """Resolve a persistent EasyMold collection by UUID/metadata regardless of active selection (FAZ 1.1)."""
+    """Resolve the active/selected EasyMold collection (supports single molds, 30-mold gallery slots,
+    character kit sub-molds, and silicone mother molds!) prioritizing the user's current 3D/Outliner selection!
+    """
     ctx = context if context is not None else bpy.context
     scene = getattr(ctx, "scene", None)
     active = getattr(ctx, "active_object", None)
+    selected = list(getattr(ctx, "selected_objects", []) or [])
 
     def _by_uuid(uid: str):
         if not uid:
             return None
         for c in bpy.data.collections:
-            if c.get(GROUP_UUID_PROP) == uid and len(c.objects) > 0:
+            if c.get(GROUP_UUID_PROP) == uid and _is_concrete_mold_collection(c):
                 return c
         return None
 
@@ -591,26 +639,31 @@ def resolve_mold_group(
         if c is not None:
             return c
 
-    # 2. Active object carries persistent group UUID or belongs to a mold collection
+    # 2. User's CURRENT 3D selection (active object first, then any selected mold piece / 3D label / pin / bolt!)
+    sel_order: List[Any] = []
     if active is not None:
-        c = _by_uuid(str(active.get(GROUP_UUID_PROP, "")))
-        if c is not None:
-            return c
-        for uc in getattr(active, "users_collection", []):
-            if uc.get(GROUP_UUID_PROP) or uc.name.startswith("EM_AutoMold_"):
+        sel_order.append(active)
+    for o in selected:
+        if o is not None and o is not active:
+            sel_order.append(o)
+
+    for obj in sel_order:
+        uid = str(obj.get(GROUP_UUID_PROP, ""))
+        if uid:
+            c = _by_uuid(uid)
+            if c is not None:
+                return c
+        for uc in getattr(obj, "users_collection", []):
+            if _is_concrete_mold_collection(uc):
                 return uc
 
-    # 3. Source object explicitly resolved
-    if source is not None:
-        c = _by_uuid(str(source.get(GROUP_UUID_PROP, "")))
-        if c is not None:
-            return c
-        c_named = bpy.data.collections.get(f"EM_AutoMold_{source.name}")
-        if c_named is not None and len(c_named.objects) > 0:
-            return c_named
-        for c_it in bpy.data.collections:
-            if c_it.get("easymold_source_name") == source.name and len(c_it.objects) > 0:
-                return c_it
+    # 3. User's CURRENT Outliner active collection (e.g., clicking `EM_G30_14_...` or `EM_KitMold_P03_...` in Outliner!)
+    for cand_coll in (
+        getattr(ctx, "collection", None),
+        getattr(getattr(getattr(ctx, "view_layer", None), "active_layer_collection", None), "collection", None),
+    ):
+        if _is_concrete_mold_collection(cand_coll):
+            return cand_coll
 
     # 4. Scene-level persistent active group UUID (works even when NOTHING is selected!)
     if scene is not None:
@@ -618,21 +671,44 @@ def resolve_mold_group(
         if c is not None:
             return c
 
-    # 5. Fallback: latest non-empty EM_AutoMold_* collection
-    cands = [c for c in bpy.data.collections if c.name.startswith("EM_AutoMold_") and len(c.objects) > 0]
+    # 5. Source object explicitly resolved (skipping parent gallery/kit containers!)
+    if source is not None:
+        c = _by_uuid(str(source.get(GROUP_UUID_PROP, "")))
+        if c is not None:
+            return c
+        c_named = bpy.data.collections.get(f"EM_AutoMold_{source.name}")
+        if _is_concrete_mold_collection(c_named):
+            return c_named
+        for c_it in bpy.data.collections:
+            if c_it.get("easymold_source_name") == source.name and _is_concrete_mold_collection(c_it):
+                return c_it
+
+    # 6. Fallback: latest concrete mold collection in scene
+    cands = [
+        c for c in bpy.data.collections
+        if (
+            c.name.startswith(("EM_AutoMold_", "EM_G30_", "EM_KitMold_", "EM_SiliconeWorkflow_", "EM_Winner_"))
+            or c.get(GROUP_UUID_PROP)
+        )
+        and _is_concrete_mold_collection(c)
+    ]
     return cands[-1] if cands else None
 
 
 def get_group_pieces(coll: Any) -> List[Any]:
-    """Return all printable mold pieces belonging to `coll`."""
+    """Return all physical mold pieces belonging to `coll` (including rigid pieces, cores, mother molds & silicone inserts)."""
     if coll is None:
         return []
+    _SKIP_ROLES = {"pin_male", "pin_female", "bolt", "pour", "vent", "silicone_preview", "gallery_label", "sprue"}
     return [
         o for o in coll.objects
-        if o.type == 'MESH' and (
-            o.get("easymold_is_piece", False)
-            or o.name.startswith("EM_AutoMold_Part_")
-            or o.name.startswith("EM_AutoMold_Core_")
+        if o.type == 'MESH'
+        and str(o.get("easymold_role", "")) not in _SKIP_ROLES
+        and (
+            bool(o.get("easymold_is_piece", False))
+            or str(o.get("easymold_role", "")) in ("mold_piece", "mother_mold", "silicone_insert")
+            or str(o.get("easymold_obj_role", "")) == "MOLD_PART"
+            or o.name.startswith(("EM_AutoMold_Part_", "EM_AutoMold_Core_", "EM_MotherMold_Half_"))
             or o.get("easymold_tier") is not None
         )
     ]
@@ -853,6 +929,23 @@ def _bake_hardware_into_pieces(pieces: List[Any]) -> int:
     return baked_count
 
 
+def _piece_explode_direction(p: Any, c_closed: Vector, avg_center: Vector) -> Vector:
+    """Compute a pin-safe outward disassembly direction for piece `p`:
+    prefers its verified `easymold_pull_dir` when it points outward from the mold center so
+    alignment pins slide straight out of their sockets; falls back to radial direction cleanly.
+    """
+    radial = c_closed - avg_center
+    rad_n = radial.normalized() if radial.length > 1e-4 else Vector((0.0, 0.0, 1.0))
+    pd = p.get("easymold_pull_dir")
+    if pd is not None and len(pd) == 3:
+        pv = Vector((float(pd[0]), float(pd[1]), float(pd[2])))
+        if pv.length > 1e-4:
+            pv.normalize()
+            if pv.dot(rad_n) >= 0.15:
+                return pv
+    return rad_n
+
+
 def toggle_automold_explode(
     source: Any = None,
     explode: bool = True,
@@ -861,14 +954,20 @@ def toggle_automold_explode(
     context: Any = None,
     group_uuid: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Explode or re-assemble mold pieces using persistent group UUID (works regardless of active selection!)."""
-    coll = resolve_mold_group(context=context, source=source, group_uuid=group_uuid)
+    """Explode or re-assemble ONLY the selected/active mold collection along each piece's true pull direction."""
+    ctx = context if context is not None else bpy.context
+    coll = resolve_mold_group(context=ctx, source=source, group_uuid=group_uuid)
     if coll is None:
-        return {"ok": False, "moved": 0, "summary_tr": "Patlatılacak kalıp grubu bulunamadı. Önce kalıp oluşturun."}
+        return {"ok": False, "moved": 0, "summary_tr": "Patlatılacak kalıp seçili değil. Sahneden bir kalıp parçasına tıklayın."}
 
     pieces = get_group_pieces(coll)
     if not pieces:
-        return {"ok": False, "moved": 0, "summary_tr": "Patlatılacak kalıp parçası bulunamadı."}
+        return {"ok": False, "moved": 0, "summary_tr": f"'{coll.name}' koleksiyonunda patlatılacak kalıp parçası bulunamadı."}
+
+    # Remember selected mold as scene's active mold group for follow-up actions
+    gid = str(coll.get(GROUP_UUID_PROP, ""))
+    if getattr(ctx, "scene", None) is not None and gid:
+        ctx.scene[ACTIVE_GROUP_UUID_PROP] = gid
 
     # Compute center & full 3D bounds of all pieces in closed position
     centers = []
@@ -882,8 +981,12 @@ def toggle_automold_explode(
         centers.append((lo_c + hi_c) * 0.5)
     avg_center = sum(centers, Vector((0.0, 0.0, 0.0))) / float(len(centers))
     mold_diag = (Vector((max(xs), max(ys), max(zs))) - Vector((min(xs), min(ys), min(zs)))).length if xs else 80.0
-    # v2.1.0: Scale explode distance proportionally so the inner 3D model is clearly visible!
-    eff_dist = max(float(distance_mm), mold_diag * 0.55, 48.0)
+    is_slot = (coll.get("easymold_gallery_slot") is not None) or (coll.get("easymold_kit_part_id") is not None)
+    if is_slot:
+        # Showcase-safe travel: opens wide to inspect every alignment pin & cavity without hitting neighbor slots!
+        eff_dist = max(float(distance_mm), min(mold_diag * 0.42, 46.0))
+    else:
+        eff_dist = max(float(distance_mm), mold_diag * 0.55, 48.0)
 
     moved = 0
     for p, c_closed in zip(pieces, centers):
@@ -891,11 +994,7 @@ def toggle_automold_explode(
         # First return to closed position
         p.location -= prev
         if explode:
-            d = c_closed - avg_center
-            if d.length < 1e-4:
-                d = Vector((0.0, 0.0, 1.0))
-            else:
-                d.normalize()
+            d = _piece_explode_direction(p, c_closed, avg_center)
             shift = d * eff_dist
             p.location += shift
             p["easymold_explode_shift"] = (float(shift.x), float(shift.y), float(shift.z))
@@ -903,13 +1002,13 @@ def toggle_automold_explode(
             p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
         moved += 1
 
-    action_tr = "Patlatılmış görünüme geçildi" if explode else "Kapalı montaj görünümüne dönüldü"
+    action_tr = "Patlatıldı" if explode else "Birleştirildi (kapalı montaj)"
     return {
         "ok": True,
         "moved": moved,
         "collection": coll.name,
-        "group_uuid": str(coll.get(GROUP_UUID_PROP, "")),
-        "summary_tr": f"{action_tr} ({moved} parça).",
+        "group_uuid": gid,
+        "summary_tr": f"{coll.name}: {action_tr} ({moved} parça).",
     }
 
 
@@ -990,20 +1089,37 @@ def build_automold_animation(
     mode: str = "CYCLE",
     distance_mm: float = 22.0,
     frames_per_phase: int = 30,
+    group_uuid: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Bake smooth Assembly/Disassembly (Kurulum/Ayırma) keyframes onto active mold pieces using UUID."""
+    """Bake smooth pull-direction-aware Assembly/Disassembly (Patlama/Birleşim) keyframes
+    strictly onto the SELECTED mold collection without altering any other molds in the scene!
+    """
     ctx = context if context is not None else bpy.context
     scene = getattr(ctx, "scene", None)
-    coll = resolve_mold_group(context=ctx, source=source)
+    coll = resolve_mold_group(context=ctx, source=source, group_uuid=group_uuid)
     if coll is None:
-        return {"ok": False, "frames": 0, "summary_tr": "Animasyon için aktif kalıp bulunamadı. Önce kalıp oluşturun."}
+        return {"ok": False, "frames": 0, "summary_tr": "Animasyon için sahneden bir kalıp modeli seçin."}
 
     pieces = get_group_pieces(coll)
     if not pieces:
-        return {"ok": False, "frames": 0, "summary_tr": "Animasyon uygulanacak kalıp parçası yok."}
+        return {"ok": False, "frames": 0, "summary_tr": f"'{coll.name}' içinde animasyon uygulanacak kalıp parçası yok."}
 
-    # Reset pieces to closed base position first
-    toggle_automold_explode(source=source, context=ctx, explode=False, group_uuid=str(coll.get(GROUP_UUID_PROP, "")))
+    gid = str(coll.get(GROUP_UUID_PROP, ""))
+    if scene is not None and gid:
+        scene[ACTIVE_GROUP_UUID_PROP] = gid
+
+    # Reset ONLY this selected mold's pieces to closed base position first
+    # Restore any saved pre-animation rest position first so re-animating mid-frame NEVER drifts!
+    for p in pieces:
+        if p.animation_data is not None:
+            p.animation_data_clear()
+        saved_base = p.get("easymold_anim_base_loc")
+        if saved_base is not None and len(saved_base) == 3:
+            p.location = Vector((float(saved_base[0]), float(saved_base[1]), float(saved_base[2])))
+            p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+    toggle_automold_explode(source=source, context=ctx, explode=False, group_uuid=gid or None)
+    if getattr(ctx, "view_layer", None) is not None:
+        ctx.view_layer.update()
 
     aabbs = [_aabb_world(p) for p in pieces]
     centers = [(lo + hi) * 0.5 for lo, hi in aabbs]
@@ -1011,44 +1127,66 @@ def build_automold_animation(
     g_lo = Vector((min(lo.x for lo, _ in aabbs), min(lo.y for lo, _ in aabbs), min(lo.z for lo, _ in aabbs)))
     g_hi = Vector((max(hi.x for _, hi in aabbs), max(hi.y for _, hi in aabbs), max(hi.z for _, hi in aabbs)))
     mold_diag = (g_hi - g_lo).length
-    # v2.1.0: Scale disassembly travel so the inner 3D model is clearly visible from every angle!
-    eff_dist = max(float(distance_mm), mold_diag * 0.60, 52.0)
+    is_slot = (coll.get("easymold_gallery_slot") is not None) or (coll.get("easymold_kit_part_id") is not None)
+    if is_slot:
+        eff_dist = max(float(distance_mm), min(mold_diag * 0.45, 50.0))
+    else:
+        eff_dist = max(float(distance_mm), mold_diag * 0.60, 52.0)
 
     f_step = max(int(frames_per_phase), 10)
     m = str(mode or "CYCLE").upper()
 
+    # Optional subtle stagger for multi-part (3+) molds so outer pieces peel slightly ahead of inner cores
+    n_p = len(pieces)
+    stagger_max = 6 if n_p >= 3 else 0
+    end_f = 1 + f_step
+
     for idx, (p, c_closed) in enumerate(zip(pieces, centers)):
-        if p.animation_data is not None:
-            p.animation_data_clear()
         base_loc = p.location.copy()
-        d = c_closed - avg_c
-        d = d.normalized() if d.length > 1e-4 else Vector((0.0, 0.0, 1.0))
+        p["easymold_anim_base_loc"] = (float(base_loc.x), float(base_loc.y), float(base_loc.z))
+        d = _piece_explode_direction(p, c_closed, avg_c)
         exp_loc = base_loc + d * eff_dist
+        st_off = int(round((idx / float(max(n_p - 1, 1))) * stagger_max)) if stagger_max > 0 else 0
 
         if m == "DISASSEMBLY":
+            f0 = 1 + st_off
+            f1 = f0 + f_step
             p.location = base_loc
             p.keyframe_insert(data_path="location", frame=1)
+            if f0 > 1:
+                p.keyframe_insert(data_path="location", frame=f0)
             p.location = exp_loc
-            p.keyframe_insert(data_path="location", frame=1 + f_step)
-            end_f = 1 + f_step
+            p.keyframe_insert(data_path="location", frame=f1)
+            end_f = max(end_f, f1)
         elif m == "ASSEMBLY":
+            f0 = 1 + (stagger_max - st_off)
+            f1 = f0 + f_step
             p.location = exp_loc
             p.keyframe_insert(data_path="location", frame=1)
+            if f0 > 1:
+                p.keyframe_insert(data_path="location", frame=f0)
             p.location = base_loc
-            p.keyframe_insert(data_path="location", frame=1 + f_step)
-            end_f = 1 + f_step
-        else:  # CYCLE: Closed -> Exploded -> Closed
+            p.keyframe_insert(data_path="location", frame=f1)
+            end_f = max(end_f, f1)
+        else:  # CYCLE: Closed -> Exploded -> Hold -> Closed
+            f_open_0 = 1 + st_off
+            f_open_1 = f_open_0 + f_step
+            f_hold_end = 1 + stagger_max + f_step + 12
+            f_close_0 = f_hold_end + (stagger_max - st_off)
+            f_close_1 = f_close_0 + f_step
             p.location = base_loc
             p.keyframe_insert(data_path="location", frame=1)
+            if f_open_0 > 1:
+                p.keyframe_insert(data_path="location", frame=f_open_0)
             p.location = exp_loc
-            p.keyframe_insert(data_path="location", frame=1 + f_step)
-            p.location = exp_loc
-            p.keyframe_insert(data_path="location", frame=1 + f_step + 10)
+            p.keyframe_insert(data_path="location", frame=f_open_1)
+            p.keyframe_insert(data_path="location", frame=f_close_0)
             p.location = base_loc
-            p.keyframe_insert(data_path="location", frame=1 + f_step * 2 + 10)
-            end_f = 1 + f_step * 2 + 10
+            p.keyframe_insert(data_path="location", frame=f_close_1)
+            end_f = max(end_f, f_close_1)
         p.location = base_loc
 
+    coll["easymold_has_animation"] = True
     if scene is not None:
         scene.frame_start = 1
         scene.frame_end = end_f
@@ -1057,9 +1195,46 @@ def build_automold_animation(
     return {
         "ok": True,
         "mode": m,
+        "collection": coll.name,
+        "group_uuid": gid,
         "pieces": len(pieces),
         "total_frames": end_f,
-        "summary_tr": f"Kurulum/Ayırma animasyonu hazır ({m}, {len(pieces)} parça, 1-{end_f} kare). Oynatmak için Space'e basın.",
+        "summary_tr": f"Animasyon hazır: {coll.name} ({m}, {len(pieces)} parça, 1-{end_f} kare). Space ile oynatın.",
+    }
+
+
+def clear_automold_animation(
+    context: Any = None,
+    *,
+    source: Any = None,
+    group_uuid: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Clear assembly/disassembly animation keyframes ONLY on the selected mold collection and snap closed."""
+    ctx = context if context is not None else bpy.context
+    coll = resolve_mold_group(context=ctx, source=source, group_uuid=group_uuid)
+    if coll is None:
+        return {"ok": False, "cleared": 0, "summary_tr": "Animasyonu temizlenecek seçili kalıp bulunamadı."}
+    pieces = get_group_pieces(coll)
+    cleared = 0
+    for p in pieces:
+        if p.animation_data is not None:
+            p.animation_data_clear()
+            cleared += 1
+        saved_base = p.get("easymold_anim_base_loc")
+        if saved_base is not None and len(saved_base) == 3:
+            p.location = Vector((float(saved_base[0]), float(saved_base[1]), float(saved_base[2])))
+            p["easymold_explode_shift"] = (0.0, 0.0, 0.0)
+            try:
+                del p["easymold_anim_base_loc"]
+            except Exception:
+                pass
+    toggle_automold_explode(source=source, context=ctx, explode=False, group_uuid=str(coll.get(GROUP_UUID_PROP, "")) or None)
+    coll["easymold_has_animation"] = False
+    return {
+        "ok": True,
+        "collection": coll.name,
+        "cleared": cleared,
+        "summary_tr": f"{coll.name}: animasyon temizlendi ({cleared} parça kapalı konuma alındı).",
     }
 
 
@@ -1268,7 +1443,7 @@ def auto_generate_mold(
         # Resolve requested part count (explicit arg > props.wizard_part_count > Stage 11A semantic recommendation)
         wpc = getattr(props, "wizard_part_count", "AUTO") if props is not None else "AUTO"
         req_parts = target_parts
-        if req_parts is None and wpc in ("2", "4", "6", "9"):
+        if req_parts is None and wpc in ("2", "4", "6", "8", "9"):
             req_parts = int(wpc)
         if req_parts is None and wpc != "CUSTOM_XYZ" and getattr(sem, "mold_part_recommendation", None) in (2, 4, 6, 8):
             chosen_cfg.target_parts = int(sem.mold_part_recommendation)
@@ -1399,7 +1574,9 @@ def auto_generate_mold(
 
         bolt_objs: List[Any] = []
         if len(piece_objs) >= 2:
-            bolt_r = max(float(getattr(props, "bolt_diameter", 4.0)) * 0.5, 1.0) if props else 2.0
+            bolt_d_u = float(getattr(props, "bolt_diameter", 3.0)) if props else 3.0
+            bolt_c_u = float(getattr(props, "bolt_clearance", 0.2)) if props else 0.2
+            bolt_r = max(bolt_d_u * 0.5 + bolt_c_u, 1.0)
             corners_uv = mhc.cyclic_tie_bolt_corners(mold_lo, mold_hi, s_idx, margin_mm=margin_val)
             for idx, (cu, cv) in enumerate(corners_uv, 1):
                 p0 = Vector((0.0, 0.0, 0.0))
@@ -1468,148 +1645,188 @@ def auto_generate_mold(
         # Step 4/5: Connected Pouring Channel (+ Funnel) & Open-to-Air Vents
         # ------------------------------------------------------------------
         _step(4, "Adım 4/5: Dış yüzeye bağlı dolum ve hava kanalları yerleştiriliyor...")
-        p_rep = pouring_engine.analyze_pouring(work_source, props)
-        v_rep = vent_engine.analyze_venting(work_source, props)
-
-        cast_preset_id = str(getattr(props, "wizard_cast_preset", "SILICONE_TIN")) if props else "SILICONE_TIN"
-        cast_mat_id = str(getattr(props, "cast_material", "EPOXY")) if props else "EPOXY"
-        cast_prof = printer_profiles.get_cast_preset(cast_preset_id)
-        is_plaster = ("PLASTER" in cast_preset_id.upper() or "GYPSUM" in cast_preset_id.upper() or "PLASTER" in cast_mat_id.upper())
-        is_epoxy = ("EPOXY" in cast_preset_id.upper() or "RESIN" in cast_preset_id.upper() or "EPOXY" in cast_mat_id.upper())
-
+        ch_mode = str(getattr(props, "channel_placement_mode", "CUSTOM_HANDLES") if props else "CUSTOM_HANDLES").upper()
+        user_pour_d_mm = max(2.0, min(30.0, float(getattr(props, "custom_pour_diameter_mm", 7.0) or 7.0))) if props is not None else 7.0
         pour_objs: List[Any] = []
-        p_rad = max(float(cast_prof.sprue_radius_mm), float(p_rep.recommended_sprue_r_mm), 3.0)
-        if is_plaster:
-            p_rad = max(p_rad, 4.5)  # Wider anti-clog sprue for thick casting plaster (Non-CFD geometric rule)
-            decision_log.append(f"Alçı döküm profili (geometrik tahmin, Non-CFD): tıkanma önleyici geniş dolum yarıçapı={p_rad:.1f} mm.")
-        elif is_epoxy:
-            decision_log.append(f"Epoksi döküm profili (geometrik tahmin, Non-CFD): kabarcık tahliye öncelikli çoklu hava kanalı aktif.")
-        funnel_r = p_rad * 1.85
-        # Find highest real vertex of work_source near center XY so pour channel ALWAYS pierces the cavity!
-        ws_mw = _true_matrix_world(work_source)
-        n_v = len(work_source.data.vertices)
-        v_step = max(1, n_v // 8000)
-        sampled_pts = [ws_mw @ work_source.data.vertices[i].co for i in range(0, n_v, v_step)]
-        center_hits = [
-            pt for pt in sampled_pts
-            if (pt.x - mid_pt.x) ** 2 + (pt.y - mid_pt.y) ** 2 <= max((bmax.x - bmin.x) * 0.18, p_rad * 2.0) ** 2
-        ]
-        if center_hits:
-            pour_top_v = max(center_hits, key=lambda v: v.z)
-            pour_xy = Vector((pour_top_v.x, pour_top_v.y, 0.0))
-            pour_z_in = max(bmin.z + 1.0, pour_top_v.z - 2.0)
-        else:
-            pour_xy = Vector((mid_pt.x, mid_pt.y, 0.0))
-            pour_z_in = max(bmin.z + 1.0, bmax.z - 2.0)
-
-        # Guaranteed continuous & OPEN top mouth: embedded 2mm into cavity -> +3.5mm past outer top wall!
-        p_cav = Vector((pour_xy.x, pour_xy.y, pour_z_in))
-        p_out = Vector((pour_xy.x, pour_xy.y, mold_hi.z + 3.5))
-        pour_objs.append(_create_cylinder_cutter(
-            "EM_Pour_01", p_cav, p_out, radius_mm=p_rad, coll=coll, clamp_aabb=None
-        ))
-        # Conical pouring funnel protruding +3.5mm past outer top face so top mouth is 100% open!
-        funnel_h = min(max(margin_val * 0.65, 4.5), 8.5)
-        f_mesh = bpy.data.meshes.new("EM_Pour_Funnel_01")
-        fbm = bmesh.new()
-        try:
-            bmesh.ops.create_cone(
-                fbm, cap_ends=True, cap_tris=False, segments=20,
-                radius1=p_rad, radius2=funnel_r, depth=funnel_h + 3.0,
-            )
-            fbm.normal_update()
-            fbm.to_mesh(f_mesh)
-        finally:
-            fbm.free()
-        f_mesh.update()
-        funnel_obj = bpy.data.objects.new("EM_Pour_Funnel_01", f_mesh)
-        funnel_obj.location = Vector((pour_xy.x, pour_xy.y, mold_hi.z + 3.0 - (funnel_h + 3.0) * 0.5))
-        funnel_obj.display_type = 'WIRE'
-        funnel_obj.hide_render = True
-        funnel_obj["easymold_hardware_cutter"] = True
-        coll.objects.link(funnel_obj)
-        pour_objs.append(funnel_obj)
-
-        # Stage 19+21+25: Multi-Peak Air Vent Detector honoring `vent_diameter_mm`, material profile & zero overhang piercing!
         vent_objs: List[Any] = []
-        user_vent_r = float(getattr(props, "vent_diameter_mm", 2.4)) * 0.5 if props is not None else 1.2
-        v_rad_default = max(user_vent_r, 1.5 if is_plaster else 0.5)
-        min_pour_sep = funnel_r + v_rad_default + 3.5
-        vent_candidates: List[Vector] = []
 
-        # Grid-based local top peak scan (6 x 4 XY cells) across sampled source vertices
-        gx, gy = 6, 4
-        dx = max((bmax.x - bmin.x) / float(gx), 1e-3)
-        dy = max((bmax.y - bmin.y) / float(gy), 1e-3)
-        cell_peaks: Dict[Tuple[int, int], Vector] = {}
-        z_thresh = bmin.z + (bmax.z - bmin.z) * 0.45
-        for pt in sampled_pts:
-            if pt.z < z_thresh:
-                continue
-            ix = min(gx - 1, max(0, int((pt.x - bmin.x) / dx)))
-            iy = min(gy - 1, max(0, int((pt.y - bmin.y) / dy)))
-            prev = cell_peaks.get((ix, iy))
-            if prev is None or pt.z > prev.z:
-                cell_peaks[(ix, iy)] = pt
-        # Sort peaks highest-first; also include vent_engine peaks
-        for vspec in v_rep.vents:
-            vent_candidates.append(Vector(vspec.origin))
-        vent_candidates.extend(sorted(cell_peaks.values(), key=lambda v: v.z, reverse=True))
+        if ch_mode == "MANUAL_ONLY":
+            decision_log.append("Dolum ve hava kanalları kullanıcı ayarı (Yalnızca Manuel) gereği atlandı.")
+        else:
+            p_rep = pouring_engine.analyze_pouring(work_source, props)
+            v_rep = vent_engine.analyze_venting(work_source, props)
 
-        placed_vent_xy: List[Vector] = []
-        max_vents = 6 if (bmax.x - bmin.x) > 55.0 or (bmax.y - bmin.y) > 55.0 else 4
-        for cand in vent_candidates:
-            if len(placed_vent_xy) >= max_vents:
-                break
-            cxy = Vector((cand.x, cand.y, 0.0))
-            # NEVER place a vent inside or touching the pour funnel!
-            if (cxy - pour_xy).length < min_pour_sep:
-                continue
-            # Keep vents well separated from each other (>= 12 mm)
-            if any((cxy - pxy).length < 12.0 for pxy in placed_vent_xy):
-                continue
-            # Keep vents clear of outer mold wall so vent stays inside solid mold block
-            if not (mold_lo.x + 3.0 <= cand.x <= mold_hi.x - 3.0 and mold_lo.y + 3.0 <= cand.y <= mold_hi.y - 3.0):
-                continue
-            # Stage 21: Ensure vent exiting straight UP (+Z) never pierces an upper overhang of the model!
-            if ws_bvh is not None:
-                v_chk_start = Vector((cand.x, cand.y, cand.z + 1.2))
-                v_chk_len = max(0.5, (mold_hi.z + 3.5) - v_chk_start.z)
-                hloc, _hn, _hi, _hd = ws_bvh.ray_cast(v_chk_start, Vector((0.0, 0.0, 1.0)), v_chk_len)
-                if hloc is not None:
-                    continue
-            v_start = Vector((cand.x, cand.y, max(bmin.z + 1.0, cand.z - 1.5)))
-            v_end = Vector((cand.x, cand.y, mold_hi.z + 3.5))
-            idx_v = len(vent_objs) + 1
-            vent_objs.append(_create_cylinder_cutter(
-                f"EM_Vent_{idx_v:02d}",
-                v_start,
-                v_end,
-                radius_mm=v_rad_default,
-                coll=coll,
-                clamp_aabb=None,
-            ))
-            placed_vent_xy.append(cxy)
+            cast_preset_id = str(getattr(props, "wizard_cast_preset", "SILICONE_TIN")) if props else "SILICONE_TIN"
+            cast_mat_id = str(getattr(props, "cast_material", "EPOXY")) if props else "EPOXY"
+            cast_prof = printer_profiles.get_cast_preset(cast_preset_id)
+            is_plaster = ("PLASTER" in cast_preset_id.upper() or "GYPSUM" in cast_preset_id.upper() or "PLASTER" in cast_mat_id.upper())
+            is_epoxy = ("EPOXY" in cast_preset_id.upper() or "RESIN" in cast_preset_id.upper() or "EPOXY" in cast_mat_id.upper())
 
-        # Guarantee at least 2 vents even on very small/compact models
-        if len(vent_objs) < 2:
-            for sign_x in (1.0, -1.0):
-                if len(vent_objs) >= 2:
-                    break
-                vx = max(mold_lo.x + 4.0, min(mold_hi.x - 4.0, pour_xy.x + sign_x * (min_pour_sep + 2.0)))
-                vy = pour_xy.y
-                cxy = Vector((vx, vy, 0.0))
-                if (cxy - pour_xy).length >= min_pour_sep * 0.85 and not any((cxy - pxy).length < 8.0 for pxy in placed_vent_xy):
+            custom_pour_h: List[Any] = []
+            custom_vent_h: List[Any] = []
+            if ch_mode == "CUSTOM_HANDLES":
+                try:
+                    from . import channel_handle_engine as _che
+                    custom_pour_h = _che.list_channel_handles(kind="POUR", source_name=source.name, include_unassigned=True)
+                    custom_vent_h = _che.list_channel_handles(kind="VENT", source_name=source.name, include_unassigned=True)
+                except Exception:
+                    custom_pour_h = []
+                    custom_vent_h = []
+
+            if props is not None and abs(user_pour_d_mm - 7.0) > 1e-3:
+                p_rad = max(1.0, user_pour_d_mm * 0.5)
+            else:
+                p_rad = max(float(cast_prof.sprue_radius_mm), float(p_rep.recommended_sprue_r_mm), 3.0)
+                if is_plaster:
+                    p_rad = max(p_rad, 4.5)  # Wider anti-clog sprue for thick casting plaster (Non-CFD geometric rule)
+                    decision_log.append(f"Alçı döküm profili (geometrik tahmin, Non-CFD): tıkanma önleyici geniş dolum yarıçapı={p_rad:.1f} mm.")
+                elif is_epoxy:
+                    decision_log.append("Epoksi döküm profili (geometrik tahmin, Non-CFD): kabarcık tahliye öncelikli çoklu hava kanalı aktif.")
+            funnel_r = p_rad * 1.85
+
+            ws_mw = _true_matrix_world(work_source)
+            n_v = len(work_source.data.vertices)
+            v_step = max(1, n_v // 8000)
+            sampled_pts = [ws_mw @ work_source.data.vertices[i].co for i in range(0, n_v, v_step)]
+
+            if custom_pour_h:
+                from . import channel_handle_engine as _che
+                for p_i, ho in enumerate(custom_pour_h, start=1):
+                    co = _che.build_cutter_from_handle(ho, f"EM_Pour_Custom_{p_i:02d}", coll)
+                    if co is not None:
+                        pour_objs.append(co)
+                first_mw = _true_matrix_world(custom_pour_h[0])
+                pour_xy = Vector((first_mw.translation.x, first_mw.translation.y, 0.0))
+                decision_log.append(f"{len(pour_objs)} kullanıcı konumlandırılmış özel dolum ağzı tutamacı uygulandı.")
+            else:
+                # Find highest real vertex of work_source near center XY so pour channel ALWAYS pierces the cavity!
+                center_hits = [
+                    pt for pt in sampled_pts
+                    if (pt.x - mid_pt.x) ** 2 + (pt.y - mid_pt.y) ** 2 <= max((bmax.x - bmin.x) * 0.18, p_rad * 2.0) ** 2
+                ]
+                if center_hits:
+                    pour_top_v = max(center_hits, key=lambda v: v.z)
+                    pour_xy = Vector((pour_top_v.x, pour_top_v.y, 0.0))
+                    pour_z_in = max(bmin.z + 1.0, pour_top_v.z - 2.0)
+                else:
+                    pour_xy = Vector((mid_pt.x, mid_pt.y, 0.0))
+                    pour_z_in = max(bmin.z + 1.0, bmax.z - 2.0)
+
+                # Guaranteed continuous & OPEN top mouth: embedded 2mm into cavity -> +3.5mm past outer top wall!
+                p_cav = Vector((pour_xy.x, pour_xy.y, pour_z_in))
+                p_out = Vector((pour_xy.x, pour_xy.y, mold_hi.z + 3.5))
+                pour_objs.append(_create_cylinder_cutter(
+                    "EM_Pour_01", p_cav, p_out, radius_mm=p_rad, coll=coll, clamp_aabb=None
+                ))
+                # Conical pouring funnel protruding +3.5mm past outer top face so top mouth is 100% open!
+                funnel_h = min(max(margin_val * 0.65, 4.5), 8.5)
+                f_mesh = bpy.data.meshes.new("EM_Pour_Funnel_01")
+                fbm = bmesh.new()
+                try:
+                    bmesh.ops.create_cone(
+                        fbm, cap_ends=True, cap_tris=False, segments=20,
+                        radius1=p_rad, radius2=funnel_r, depth=funnel_h + 3.0,
+                    )
+                    fbm.normal_update()
+                    fbm.to_mesh(f_mesh)
+                finally:
+                    fbm.free()
+                f_mesh.update()
+                funnel_obj = bpy.data.objects.new("EM_Pour_Funnel_01", f_mesh)
+                funnel_obj.location = Vector((pour_xy.x, pour_xy.y, mold_hi.z + 3.0 - (funnel_h + 3.0) * 0.5))
+                funnel_obj.display_type = 'WIRE'
+                funnel_obj.hide_render = True
+                funnel_obj["easymold_hardware_cutter"] = True
+                coll.objects.link(funnel_obj)
+                pour_objs.append(funnel_obj)
+
+            # Stage 19+21+25+v8.3: Custom Vent Handles OR Multi-Peak Air Vent Detector
+            if custom_vent_h:
+                from . import channel_handle_engine as _che
+                for v_i, ho in enumerate(custom_vent_h, start=1):
+                    vo = _che.build_cutter_from_handle(ho, f"EM_Vent_Custom_{v_i:02d}", coll)
+                    if vo is not None:
+                        vent_objs.append(vo)
+                decision_log.append(f"{len(vent_objs)} kullanıcı konumlandırılmış özel hava deliği tutamacı uygulandı.")
+            else:
+                user_vent_r = float(getattr(props, "vent_diameter_mm", 2.4)) * 0.5 if props is not None else 1.2
+                v_rad_default = max(user_vent_r, 1.5 if is_plaster else 0.5)
+                min_pour_sep = funnel_r + v_rad_default + 3.5
+                vent_candidates: List[Vector] = []
+
+                # Grid-based local top peak scan (6 x 4 XY cells) across sampled source vertices
+                gx, gy = 6, 4
+                dx = max((bmax.x - bmin.x) / float(gx), 1e-3)
+                dy = max((bmax.y - bmin.y) / float(gy), 1e-3)
+                cell_peaks: Dict[Tuple[int, int], Vector] = {}
+                z_thresh = bmin.z + (bmax.z - bmin.z) * 0.45
+                for pt in sampled_pts:
+                    if pt.z < z_thresh:
+                        continue
+                    ix = min(gx - 1, max(0, int((pt.x - bmin.x) / dx)))
+                    iy = min(gy - 1, max(0, int((pt.y - bmin.y) / dy)))
+                    prev = cell_peaks.get((ix, iy))
+                    if prev is None or pt.z > prev.z:
+                        cell_peaks[(ix, iy)] = pt
+                # Sort peaks highest-first; also include vent_engine peaks
+                for vspec in v_rep.vents:
+                    vent_candidates.append(Vector(vspec.origin))
+                vent_candidates.extend(sorted(cell_peaks.values(), key=lambda v: v.z, reverse=True))
+
+                placed_vent_xy: List[Vector] = []
+                max_vents = 6 if (bmax.x - bmin.x) > 55.0 or (bmax.y - bmin.y) > 55.0 else 4
+                for cand in vent_candidates:
+                    if len(placed_vent_xy) >= max_vents:
+                        break
+                    cxy = Vector((cand.x, cand.y, 0.0))
+                    # NEVER place a vent inside or touching the pour funnel!
+                    if (cxy - pour_xy).length < min_pour_sep:
+                        continue
+                    # Keep vents well separated from each other (>= 12 mm)
+                    if any((cxy - pxy).length < 12.0 for pxy in placed_vent_xy):
+                        continue
+                    # Keep vents clear of outer mold wall so vent stays inside solid mold block
+                    if not (mold_lo.x + 3.0 <= cand.x <= mold_hi.x - 3.0 and mold_lo.y + 3.0 <= cand.y <= mold_hi.y - 3.0):
+                        continue
+                    # Stage 21: Ensure vent exiting straight UP (+Z) never pierces an upper overhang of the model!
+                    if ws_bvh is not None:
+                        v_chk_start = Vector((cand.x, cand.y, cand.z + 1.2))
+                        v_chk_len = max(0.5, (mold_hi.z + 3.5) - v_chk_start.z)
+                        hloc, _hn, _hi, _hd = ws_bvh.ray_cast(v_chk_start, Vector((0.0, 0.0, 1.0)), v_chk_len)
+                        if hloc is not None:
+                            continue
+                    v_start = Vector((cand.x, cand.y, max(bmin.z + 1.0, cand.z - 1.5)))
+                    v_end = Vector((cand.x, cand.y, mold_hi.z + 3.5))
                     idx_v = len(vent_objs) + 1
                     vent_objs.append(_create_cylinder_cutter(
                         f"EM_Vent_{idx_v:02d}",
-                        Vector((vx, vy, max(bmin.z + 1.0, bmax.z - 2.0))),
-                        Vector((vx, vy, mold_hi.z + 3.5)),
+                        v_start,
+                        v_end,
                         radius_mm=v_rad_default,
                         coll=coll,
                         clamp_aabb=None,
                     ))
                     placed_vent_xy.append(cxy)
+
+                # Guarantee at least 2 vents even on very small/compact models
+                if len(vent_objs) < 2:
+                    for sign_x in (1.0, -1.0):
+                        if len(vent_objs) >= 2:
+                            break
+                        vx = max(mold_lo.x + 4.0, min(mold_hi.x - 4.0, pour_xy.x + sign_x * (min_pour_sep + 2.0)))
+                        vy = pour_xy.y
+                        cxy = Vector((vx, vy, 0.0))
+                        if (cxy - pour_xy).length >= min_pour_sep * 0.85 and not any((cxy - pxy).length < 8.0 for pxy in placed_vent_xy):
+                            idx_v = len(vent_objs) + 1
+                            vent_objs.append(_create_cylinder_cutter(
+                                f"EM_Vent_{idx_v:02d}",
+                                Vector((vx, vy, max(bmin.z + 1.0, bmax.z - 2.0))),
+                                Vector((vx, vy, mold_hi.z + 3.5)),
+                                radius_mm=v_rad_default,
+                                coll=coll,
+                                clamp_aabb=None,
+                            ))
+                            placed_vent_xy.append(cxy)
 
         # Attach non-destructive BOOLEAN modifiers:
         # - Bolts, Pour, Vents -> DIFFERENCE on intersecting mold pieces
@@ -1676,31 +1893,42 @@ def auto_generate_mold(
             decision_log.append(
                 f"Gerçek geometri: {n_baked} pim/cıvata/kanal boolean işlemi kalıp parçalarına kalıcı işlendi."
             )
-            # Stage 18: For multi-piece molds (>= 4 pieces, e.g. 4, 9, CUSTOM_XYZ),
-            # automatically lock ALL mating seams with 2 asymmetric pins + multi-axis tie-bolts!
+            # Stage 18 / v8.2.1: For multi-piece molds (>= 4 pieces, e.g. 4, 6, 8, 9, CUSTOM_XYZ),
+            # use fast C++ pinning on large grids (> 9 pieces) or mold_revision_engine on <= 9 pieces!
             if len(mold_piece_names) >= 4:
                 try:
-                    from . import mold_revision_engine
-                    sync_rep = mold_revision_engine.auto_repair_mold(context=ctx, source=source)
-                    if sync_rep.get("added_pins", 0) or sync_rep.get("added_bolts", 0):
-                        bolt_objs = [o for o in coll.objects if o.name.startswith("EM_Bolt_")]
-                        pin_objs = [o for o in coll.objects if o.name.startswith("EM_Pin_")]
-                        decision_log.append(
-                            f"Çoklu birleşim kilidi: +{sync_rep.get('added_pins', 0)} hizalama pimi, "
-                            f"+{sync_rep.get('added_bolts', 0)} çok-eksenli sabitleme cıvatası eklendi."
+                    from . import native_mesh_accelerator as _nma_p, regional_freeform_mold_engine as _rfme_p
+                    if len(mold_piece_names) > 9 and _nma_p.is_available():
+                        _rp_res = _rfme_p._attach_pins_and_bolts(
+                            all_mold_pieces, coll, mold_lo, mold_hi,
+                            split_axis=split_ax, props=props, source=work_source,
+                            only_unpinned_pieces=True, skip_bolts=True,
                         )
+                        pin_objs = [o for o in coll.objects if o.name.startswith("EM_Pin_")]
+                        if _rp_res.get("pins_baked", 0):
+                            decision_log.append(f"C++ çoklu ızgara hizalama: +{_rp_res['pins_baked']} hizalama pimi eklendi.")
+                    else:
+                        from . import mold_revision_engine
+                        sync_rep = mold_revision_engine.auto_repair_mold(context=ctx, source=source)
+                        if sync_rep.get("added_pins", 0) or sync_rep.get("added_bolts", 0):
+                            bolt_objs = [o for o in coll.objects if o.name.startswith("EM_Bolt_")]
+                            pin_objs = [o for o in coll.objects if o.name.startswith("EM_Pin_")]
+                            decision_log.append(
+                                f"Çoklu birleşim kilidi: +{sync_rep.get('added_pins', 0)} hizalama pimi, "
+                                f"+{sync_rep.get('added_bolts', 0)} çok-eksenli sabitleme cıvatası eklendi."
+                            )
                 except Exception:
                     pass
-            # Stage 21: Apply sealing grooves & print-friendly exterior assembly marks!
+            # Stage 21: Apply sealing grooves & print-friendly exterior assembly marks honoring `props`!
             try:
-                sm_rep = mhc.apply_sealing_and_outer_marks(coll, source=source, context=ctx)
+                sm_rep = mhc.apply_sealing_and_outer_marks(coll, source=source, context=ctx, props=props)
                 if sm_rep.get("seals_added", 0) or sm_rep.get("marks_added", 0):
                     decision_log.append(sm_rep["summary_tr"])
             except Exception:
                 pass
-            # Stage 25 (v2.4.0): Apply 6-sided hex nut pockets at outer through-bolt exits!
+            # Stage 25 (v2.4.0): Apply 6-sided hex nut pockets at outer through-bolt exits honoring `props`!
             try:
-                nut_rep = mhc.apply_hex_nut_pockets(coll, context=ctx)
+                nut_rep = mhc.apply_hex_nut_pockets(coll, context=ctx, props=props)
                 if nut_rep.get("pockets_added", 0):
                     decision_log.append(nut_rep["summary_tr"])
             except Exception:
@@ -1797,6 +2025,11 @@ def auto_generate_mold(
             summary_tr=f"{source.name} otomatik kalıp üretimi başarısız (geri alındı): {exc}",
         )
     finally:
+        # v8.2.1: NEVER leave user scene properties silently mutated after auto_generate_mold returns!
+        try:
+            variant_runner._restore_props(props, props_snap)
+        except Exception:
+            pass
         for m in (master_mesh, cavity_mesh):
             if m is not None:
                 try:

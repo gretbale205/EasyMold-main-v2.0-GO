@@ -35,10 +35,16 @@ class MoldMaterialProfile:
     cte: float = 70e-6                # 1/°C coefficient of thermal expansion (ESTIMATED_DEFAULT)
     max_service_temp: float = 0.0     # °C (defaults to heat_resistance_c when 0)
     mechanical_data_source: str = "ESTIMATED_DEFAULT"
+    # v8.0 Phase 6 datasheet provenance fields (additive, 100% backward-compatible)
+    datasheet_url: str = ""
+    datasheet_revision: str = ""
+    provenance: str = "ESTIMATED_DEFAULT"  # ESTIMATED_DEFAULT | USER_OVERRIDE | MEASURED_DATASHEET
 
     def __post_init__(self):
         if self.max_service_temp <= 0.0:
             self.max_service_temp = float(self.heat_resistance_c)
+        if not self.provenance or self.provenance == "ESTIMATED_DEFAULT":
+            self.provenance = self.data_source
 
     def get(self, key: str, default=None):
         """Backward-compatible dict-style field access."""
@@ -61,6 +67,9 @@ class MoldMaterialProfile:
             "max_service_temp": self.max_service_temp,
             "data_source": self.data_source,
             "mechanical_data_source": self.mechanical_data_source,
+            "datasheet_url": self.datasheet_url,
+            "datasheet_revision": self.datasheet_revision,
+            "provenance": self.provenance,
         }
 
 
@@ -82,6 +91,15 @@ class CastMaterialProfile:
     recommended_vent_r_mm: float      # mm
     vent_requirement: str             # HIGH, MEDIUM, LOW
     data_source: str = "ESTIMATED_DEFAULT"
+    # v8.0 Phase 6 datasheet provenance fields
+    datasheet_url: str = ""
+    datasheet_revision: str = ""
+    provenance: str = "ESTIMATED_DEFAULT"
+    min_throat_mm: float = 2.0        # geometric narrow-section fill threshold (mm, Non-CFD)
+
+    def __post_init__(self):
+        if not self.provenance or self.provenance == "ESTIMATED_DEFAULT":
+            self.provenance = self.data_source
 
     def hydrostatic_pressure_at_temp(self, head_height_mm: float = 100.0, temp_c: float = None) -> float:
         """Estimated hydrostatic casting pressure (MPa) at given head height (mm) and temperature (°C).
@@ -119,7 +137,103 @@ class CastMaterialProfile:
             "vent_requirement": self.vent_requirement,
             "hydrostatic_pressure_at_100mm_mpa": round(self.hydrostatic_pressure_at_temp(100.0), 6),
             "data_source": self.data_source,
+            "datasheet_url": self.datasheet_url,
+            "datasheet_revision": self.datasheet_revision,
+            "provenance": self.provenance,
+            "min_throat_mm": self.min_throat_mm,
         }
+
+
+@dataclass
+class SiliconeElastomerProfile:
+    """v8.0 Phase 6: Dedicated flexible silicone profile (separate from rigid mold profiles!).
+    Flexible elastomer demolding ALWAYS requires `NEEDS_REVIEW` unless measured datasheet values
+    confirm safe elongation & tear strength for the exact undercut depth!
+    """
+    id: str
+    name_en: str
+    name_tr: str
+    cure_chemistry: str               # PLATINUM | TIN
+    shore_hardness: str               # e.g. "20A", "30A"
+    elongation_pct: float             # elongation at break (%)
+    tear_strength_kn_m: float         # die-B tear strength (kN/m)
+    cure_inhibition_warning_tr: str
+    datasheet_url: str = ""
+    datasheet_revision: str = ""
+    provenance: str = "ESTIMATED_DEFAULT"
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name_en": self.name_en,
+            "name_tr": self.name_tr,
+            "cure_chemistry": self.cure_chemistry,
+            "shore_hardness": self.shore_hardness,
+            "elongation_pct": self.elongation_pct,
+            "tear_strength_kn_m": self.tear_strength_kn_m,
+            "cure_inhibition_warning_tr": self.cure_inhibition_warning_tr,
+            "datasheet_url": self.datasheet_url,
+            "datasheet_revision": self.datasheet_revision,
+            "provenance": self.provenance,
+        }
+
+
+SILICONE_MATERIALS = {
+    "SILICONE_TIN_20A": SiliconeElastomerProfile(
+        "SILICONE_TIN_20A", "Tin-Cure Silicone (Shore 20A)", "Kalay Katalizörlü Silikon (Shore 20A)",
+        cure_chemistry="TIN", shore_hardness="20A", elongation_pct=350.0, tear_strength_kn_m=18.0,
+        cure_inhibition_warning_tr="SLA reçine yüzeylerde kürlenme inhibisyonu riski düşüktür; ancak doğrusal büzülme (%0.3-0.5) gösterebilir.",
+    ),
+    "SILICONE_PLATINUM_20A": SiliconeElastomerProfile(
+        "SILICONE_PLATINUM_20A", "Platinum-Cure Silicone (Shore 20A)", "Platin Katalizörlü Silikon (Shore 20A)",
+        cure_chemistry="PLATINUM", shore_hardness="20A", elongation_pct=500.0, tear_strength_kn_m=22.0,
+        cure_inhibition_warning_tr="UV SLA reçine ve kükürtlü killerle temas ettiğinde kürlenme inhibisyonu (yapışkan yüzey) oluşabilir! Bariyer vernik gerekir.",
+    ),
+    "SILICONE_PLATINUM_30A": SiliconeElastomerProfile(
+        "SILICONE_PLATINUM_30A", "Platinum-Cure Silicone (Shore 30A)", "Platin Katalizörlü Silikon (Shore 30A)",
+        cure_chemistry="PLATINUM", shore_hardness="30A", elongation_pct=380.0, tear_strength_kn_m=24.0,
+        cure_inhibition_warning_tr="Daha serttir (30A); derin undercut ceplerinde esneme gerilimi 20A'ya göre daha yüksektir.",
+    ),
+}
+
+
+def evaluate_silicone_demold_honesty(
+    silicone_id: str = "SILICONE_PLATINUM_20A",
+    undercut_depth_mm: float = 4.0,
+    wall_thickness_mm: float = 8.0,
+) -> dict:
+    """Honest flexible elastomer demolding check: never pretends a soft silicone stretch is a
+    rigid geometric proof — always returns `NEEDS_REVIEW` when datasheet provenance is estimated
+    or local stretch exceeds 20% of nominal elongation-at-break!
+    """
+    prof = SILICONE_MATERIALS.get(silicone_id, SILICONE_MATERIALS["SILICONE_PLATINUM_20A"])
+    w = max(float(wall_thickness_mm), 2.0)
+    est_strain_pct = (max(float(undercut_depth_mm), 0.0) / w) * 100.0
+    safe_limit_pct = prof.elongation_pct * 0.20
+    excessive = est_strain_pct > safe_limit_pct
+    if excessive:
+        verdict = "FAIL"
+        note_tr = (
+            f"Tahmini silikon gerinimi (%{est_strain_pct:.0f}), {prof.name_tr} güvenli yırtılma sınırını "
+            f"(%{safe_limit_pct:.0f}) aşıyor — lokal yarık kesim (cut-line) veya ek sert parça gerekir."
+        )
+    elif prof.provenance != "MEASURED_DATASHEET":
+        verdict = "NEEDS_REVIEW"
+        note_tr = (
+            f"{prof.name_tr} (tahmini gerinim %{est_strain_pct:.0f} <= %{safe_limit_pct:.0f}): "
+            f"veri kaynağı '{prof.provenance}' olduğundan gerçek silikon veri sayfası (datasheet) ile doğrulanmalıdır."
+        )
+    else:
+        verdict = "PASS_WITH_WARNINGS"
+        note_tr = f"{prof.name_tr} ölçümlü veri sayfasına göre güvenli aralıkta (%{est_strain_pct:.0f})."
+    return {
+        "silicone_id": prof.id,
+        "profile": prof.to_dict(),
+        "est_strain_pct": round(est_strain_pct, 1),
+        "safe_strain_limit_pct": round(safe_limit_pct, 1),
+        "verdict_4state": verdict,
+        "summary_tr": note_tr,
+    }
 
 
 MOLD_MATERIALS = {

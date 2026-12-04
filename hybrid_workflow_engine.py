@@ -222,11 +222,11 @@ def build_silicone_master_and_mother_mold(
     source: Any,
     props: Any = None,
     *,
-    silicone_wall_mm: float = 7.0,
-    mother_wall_mm: float = 10.0,
+    silicone_wall_mm: Optional[float] = None,
+    mother_wall_mm: Optional[float] = None,
     draft_deg: float = 4.0,
     contoured_draft: bool = True,
-    casting_material: str = "EPOXY",
+    casting_material: Optional[str] = None,
     shore_a: Optional[float] = None,
     elongation_limit_pct: Optional[float] = None,
     tear_strength_kn_m: Optional[float] = None,
@@ -235,8 +235,11 @@ def build_silicone_master_and_mother_mold(
     collection_name: Optional[str] = None,
     context: Any = None,
 ) -> Dict[str, Any]:
-    """WP-03 / v7.1.0 Workflow B: Build 2-stage Homothetic Drafted Silicone + Rigid Mother Mold.
+    """WP-03 / v8.2.1 Workflow B: Build 2-stage Homothetic Drafted Silicone + Rigid Mother Mold.
 
+    Honors user UI settings (`props.margin`, `props.silicone_thickness`, `props.wizard_cast_preset`,
+    `props.silicone_shore_hardness`, `props.pin_shape`, `props.bolt_diameter`, `props.sealing_type`,
+    `props.outer_mark_style`) when explicit keyword arguments are not overridden!
     Explicitly separates and evaluates ALL THREE physical extraction problems with independent
     status and confidence (NEVER conflating rigid-body clearance with elastomer deformation!):
       - Stage 1A (Master -> Silicone): Rigid 3D-printed master removal from flexible silicone
@@ -245,9 +248,29 @@ def build_silicone_master_and_mother_mold(
         Epoxy (shrinkage/exotherm/viscosity) vs Plaster (brittleness/+expansion/water-ratio) profiles.
       - Stage 2  (Silicone -> Rigid Mother Mold): Continuous Swept-Shadow verified rigid shell opening!
     """
-    from . import exact_swept_oracle as eso, topology_anatomy_analyzer as taa
+    from . import exact_swept_oracle as eso, mold_hardware_controller as mhc, topology_anatomy_analyzer as taa
 
     ctx = context if context is not None else bpy.context
+    if props is None and hasattr(ctx, "scene"):
+        props = getattr(ctx.scene, "easymold_props", None)
+    cfg_h = rfme.extract_user_mold_settings(props)
+
+    if silicone_wall_mm is None:
+        raw_sw = float(getattr(props, "silicone_thickness", 7.0)) if props is not None else 7.0
+        silicone_wall_mm = max(3.5, min(30.0, raw_sw))
+    else:
+        silicone_wall_mm = float(silicone_wall_mm)
+    if mother_wall_mm is None:
+        mother_wall_mm = float(cfg_h["margin_mm"]) if props is not None else 10.0
+    else:
+        mother_wall_mm = float(mother_wall_mm)
+    if casting_material is None:
+        casting_material = (
+            str(getattr(props, "wizard_cast_preset", "") or getattr(props, "cast_material", "EPOXY"))
+            if props is not None
+            else "EPOXY"
+        )
+
     s_lo, s_hi = amo._aabb_world(source)
     s_sz = s_hi - s_lo
     s_ctr = (s_lo + s_hi) * 0.5
@@ -267,7 +290,12 @@ def build_silicone_master_and_mother_mold(
     cast_profile = get_casting_engineering_profile(mat_up, float(s_sz.z))
 
     # v7.1.0 Honest elastomer & datasheet parameter evaluation (never fake elastomer FEA PASS!)
-    eff_shore = float(shore_a) if shore_a is not None else (15.0 if is_plaster else 22.0)
+    if shore_a is not None:
+        eff_shore = float(shore_a)
+    elif props is not None and hasattr(props, "silicone_shore_hardness"):
+        eff_shore = float(getattr(props, "silicone_shore_hardness", 20))
+    else:
+        eff_shore = 15.0 if is_plaster else 22.0
     eff_elong = float(elongation_limit_pct) if elongation_limit_pct is not None else (450.0 if eff_shore <= 20.0 else 320.0)
     eff_tear = float(tear_strength_kn_m) if tear_strength_kn_m is not None else 18.0
     missing_elastomer_params: List[str] = []
@@ -343,12 +371,19 @@ def build_silicone_master_and_mother_mold(
     sil_env.display_type = 'WIRE'
     sil_env["easymold_role"] = "silicone_preview"
 
+    import uuid as _uuid
+    gid = str(_uuid.uuid4())[:8]
+    coll[amo.GROUP_UUID_PROP] = gid
+
     halves = rfme.bisect_single_piece_freeform(mom_shell, e_ctr, n_ax, coll)
     oracle_clear = True
     for idx, h in enumerate(halves, start=1):
         h.name = f"EM_MotherMold_Half_{idx:02d}"
         h["easymold_role"] = "mother_mold"
+        h["easymold_obj_role"] = "MOLD_PART"
+        h["easymold_tier"] = "mother_mold"
         h["easymold_is_piece"] = True
+        h[amo.GROUP_UUID_PROP] = gid
         hlo, hhi = amo._aabb_world(h)
         sign = 1.0 if ((hlo + hhi) * 0.5 - e_ctr).dot(n_ax) >= 0.0 else -1.0
         pdir = n_ax * sign
@@ -357,6 +392,21 @@ def build_silicone_master_and_mother_mold(
         er = eso.check_exact_continuous_extraction(h, sil_env, pdir, grid_step_mm=0.6, max_grid_dim=96)
         if not er.is_clear:
             oracle_clear = False
+
+    # Bake real registration alignment pins, clamping bolt holes, sealing & outer marks onto the 2-part Mother Mold!
+    mom_hw_stats: Dict[str, Any] = {"pins_baked": 0, "bolts_baked": 0}
+    if len(halves) >= 2:
+        try:
+            m_lo_mom = e_ctr - mom_sz * 0.5
+            m_hi_mom = e_ctr + mom_sz * 0.5
+            mom_hw_stats = rfme._attach_pins_and_bolts(
+                halves, coll, m_lo_mom, m_hi_mom, split_axis=p_ax, props=props, source=sil_env
+            )
+            if cfg_h["sealing_type"] != "NONE" or cfg_h["outer_mark_style"] != "NONE":
+                mhc.apply_sealing_and_outer_marks(coll, source=sil_env, context=ctx, props=props)
+            ctx.view_layer.update()
+        except Exception:
+            pass
 
     stage2_ok = bool(r_sub.ok and len(halves) == 2 and all(utils.open_edges(h.data) == 0 for h in halves) and oracle_clear)
     stage2_status = "PASS" if stage2_ok else "FAIL"
@@ -374,6 +424,7 @@ def build_silicone_master_and_mother_mold(
         "physiognomy_protected": bool(dom.protect_front_physiognomy),
         "silicone_parts": silicone_parts,
         "mother_mold_pieces": len(halves),
+        "hardware_stats": mom_hw_stats,
         "silicone_wall_mm": float(silicone_wall_mm),
         "mother_wall_mm": float(mother_wall_mm),
         "draft_deg": float(draft_deg),

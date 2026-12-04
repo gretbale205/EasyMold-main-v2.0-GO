@@ -237,6 +237,7 @@ def _build_cut_plan_for_config(config: variant_generator.VariantConfig, bmin: Ve
 
 def _snapshot_props(props: Any) -> Dict[str, Any]:
     keys = (
+        "mold_type", "clamp_method", "bolt_count", "use_sprues",
         "margin", "split_axis", "sealing_type", "bolt_diameter", "bolt_preload_n",
         "use_keys", "cuts_x", "cuts_y", "cuts_z", "mold_parts",
     )

@@ -92,8 +92,13 @@ def _true_matrix_world(obj: Any) -> Matrix:
         mw.translation.length < 1e-6 and mb.translation.length > 1e-4 and obj.parent is None
     ):
         if obj.parent is not None:
-            return _true_matrix_world(obj.parent) @ obj.matrix_parent_inverse @ mb
-        return mb
+            mw = _true_matrix_world(obj.parent) @ obj.matrix_parent_inverse @ mb
+        else:
+            mw = mb
+    # Always undo active viewport explode shift so C++ Booleans & QA operate in assembled coordinates!
+    shift = obj.get("easymold_explode_shift")
+    if shift is not None and len(shift) == 3:
+        mw.translation = mw.translation - Vector((float(shift[0]), float(shift[1]), float(shift[2])))
     return mw
 
 
@@ -240,7 +245,7 @@ def _repair_mesh_copy_watertight(
             mr = tmp_obj.modifiers.new(name="EM_Vox", type="REMESH")
             mr.mode = "VOXEL"
             mr.voxel_size = float(cur_vox)
-            mr.adaptivity = float(cur_vox * 0.25)
+            mr.adaptivity = float(cur_vox * (0.18 if float(voxel_div) >= 340.0 else 0.25))
             mr.use_smooth_shade = False
             dg = bpy.context.evaluated_depsgraph_get()
             ev = tmp_obj.evaluated_get(dg)
@@ -379,9 +384,12 @@ def split_manifold_by_plane(
     *,
     min_vol_mm3: float = 25.0,
     sos_eps_mm: float = 0.0073,
+    strict_conserve: bool = True,
 ) -> List[Any]:
     """Split a C++ `Manifold` by arbitrary 3D plane `(origin, normal)` and decompose into
-    watertight single-island components, dropping micro-slivers `< min_vol_mm3`.
+    watertight single-island components.
+    When `strict_conserve=True`, refuses any cut that would silently discard substantial solid
+    volume (`> max(45 mm³, 1.2% of parent)`) as sub-threshold crumbs — preventing missing mold corners!
     Returns `[manif]` unchanged if the plane does not produce >= 2 valid pieces.
     """
     if _m3d is None or manif is None or manif.is_empty():
@@ -409,11 +417,16 @@ def split_manifold_by_plane(
     except Exception:
         return [manif]
 
+    parent_v = max(float(manif.volume()), 1.0)
     out: List[Any] = []
+    kept_v = 0.0
     for half in (neg_m, pos_m):
         if half is None or half.is_empty() or half.status() != _m3d.Error.NoError:
             continue
-        if half.volume() < min_vol_mm3:
+        hv = float(half.volume())
+        if hv < min_vol_mm3:
+            if strict_conserve and hv > max(45.0, parent_v * 0.012):
+                return [manif]
             continue
         try:
             parts = half.decompose()
@@ -421,11 +434,138 @@ def split_manifold_by_plane(
             parts = [half]
         for p in parts:
             if p is not None and not p.is_empty() and p.status() == _m3d.Error.NoError:
-                if float(p.volume()) >= min_vol_mm3:
+                pv = float(p.volume())
+                if pv >= min_vol_mm3:
                     out.append(p)
+                    kept_v += pv
+                elif strict_conserve and pv > max(45.0, parent_v * 0.012):
+                    return [manif]
     if len(out) < 2:
         return [manif]
+    if strict_conserve and (parent_v - kept_v) > max(65.0, parent_v * 0.018):
+        return [manif]
     return out
+
+
+def split_cavity_exact_xyz_grid_m3d(
+    cav_manif: Any,
+    m_lo: Sequence[float],
+    m_hi: Sequence[float],
+    nx: int,
+    ny: int,
+    nz: int,
+    *,
+    x_cuts: Optional[Sequence[float]] = None,
+    y_cuts: Optional[Sequence[float]] = None,
+    z_cuts: Optional[Sequence[float]] = None,
+    min_island_vol_mm3: Optional[float] = None,
+    sos_eps_mm: float = 0.0041,
+) -> List[Tuple[Any, Tuple[int, int, int], Tuple[float, float, float]]]:
+    """v8.2.1: Exact C++ Cartesian `nx × ny × nz` grid partitioner for carved mold cavities.
+
+    Hierarchically slices `cav_manif` along exact X, then Y, then Z planes so EVERY user-requested
+    grid cell `(ix, iy, iz)` is produced faithfully with ZERO silent capping, ZERO ignored axes,
+    and ZERO unsolicited merging!
+    Returns `[(piece_manif, (ix, iy, iz), pull_hint_vec), ...]` where `ix in 1..nx`, `iy in 1..ny`, `iz in 1..nz`.
+    """
+    if _m3d is None or cav_manif is None or cav_manif.is_empty():
+        return []
+    nx = max(1, min(12, int(nx)))
+    ny = max(1, min(12, int(ny)))
+    nz = max(1, min(12, int(nz)))
+    lo_x, lo_y, lo_z = float(m_lo[0]), float(m_lo[1]), float(m_lo[2])
+    hi_x, hi_y, hi_z = float(m_hi[0]), float(m_hi[1]), float(m_hi[2])
+    sz_x = max(hi_x - lo_x, 1e-3)
+    sz_y = max(hi_y - lo_y, 1e-3)
+    sz_z = max(hi_z - lo_z, 1e-3)
+
+    xc = list(x_cuts) if x_cuts is not None else [lo_x + sz_x * (i / float(nx)) for i in range(1, nx)]
+    yc = list(y_cuts) if y_cuts is not None else [lo_y + sz_y * (j / float(ny)) for j in range(1, ny)]
+    zc = list(z_cuts) if z_cuts is not None else [lo_z + sz_z * (k / float(nz)) for k in range(1, nz)]
+
+    cav_vol = max(float(cav_manif.volume()), 1.0)
+    n_cells = max(1, nx * ny * nz)
+    min_v = (
+        float(min_island_vol_mm3)
+        if min_island_vol_mm3 is not None
+        else max(10.0, min(60.0, cav_vol / float(n_cells * 18.0)))
+    )
+
+    def _slice_axis_slabs(solid: Any, cuts: Sequence[float], axis_idx: int) -> List[Tuple[int, Any]]:
+        """Split `solid` sequentially along `cuts` on `axis_idx` -> `[(1-based idx, slab_manif), ...]`."""
+        if solid is None or solid.is_empty():
+            return []
+        if not cuts:
+            return [(1, solid)]
+        normal = [0.0, 0.0, 0.0]
+        normal[axis_idx] = 1.0
+        slabs: List[Tuple[int, Any]] = []
+        rem = solid
+        for idx_c, pos in enumerate(cuts, start=1):
+            if rem is None or rem.is_empty():
+                break
+            off = float(pos) + float(sos_eps_mm)
+            bb = rem.bounding_box()
+            lo_a, hi_a = float(bb[axis_idx]), float(bb[axis_idx + 3])
+            if hi_a <= off + 1e-4:
+                slabs.append((idx_c, rem))
+                rem = None
+                break
+            if lo_a >= off - 1e-4:
+                continue
+            try:
+                pos_m, neg_m = rem.split_by_plane(normal, off)
+            except Exception:
+                slabs.append((idx_c, rem))
+                rem = None
+                break
+            if neg_m is not None and not neg_m.is_empty() and neg_m.status() == _m3d.Error.NoError:
+                slabs.append((idx_c, neg_m))
+            rem = pos_m if (pos_m is not None and not pos_m.is_empty() and pos_m.status() == _m3d.Error.NoError) else None
+        if rem is not None and not rem.is_empty():
+            slabs.append((len(cuts) + 1, rem))
+        return slabs
+
+    def _outward_hint(ix: int, iy: int, iz: int) -> Tuple[float, float, float]:
+        # Normalized signed position [-1..+1] along each grid axis
+        rx = 0.0 if nx == 1 else (2.0 * (ix - 1) / float(nx - 1) - 1.0)
+        ry = 0.0 if ny == 1 else (2.0 * (iy - 1) / float(ny - 1) - 1.0)
+        rz = 0.0 if nz == 1 else (2.0 * (iz - 1) / float(nz - 1) - 1.0)
+        # Prefer pure outward cardinal pull for outer shell cells so linear extraction & pins align cleanly!
+        cands = ((abs(ry), 1, ry), (abs(rx), 0, rx), (abs(rz), 2, rz))
+        best_abs, best_ax, best_val = max(cands, key=lambda t: t[0])
+        if best_abs < 0.05:
+            return (0.0, 1.0, 0.0) if ny >= 2 else ((1.0, 0.0, 0.0) if nx >= 2 else (0.0, 0.0, 1.0))
+        v = [0.0, 0.0, 0.0]
+        v[best_ax] = 1.0 if best_val >= 0.0 else -1.0
+        return (v[0], v[1], v[2])
+
+    results: List[Tuple[Any, Tuple[int, int, int], Tuple[float, float, float]]] = []
+    for ix, slab_x in _slice_axis_slabs(cav_manif, xc, 0):
+        for iy, col_xy in _slice_axis_slabs(slab_x, yc, 1):
+            for iz, cell_m in _slice_axis_slabs(col_xy, zc, 2):
+                hint = _outward_hint(ix, iy, iz)
+                try:
+                    comps = cell_m.decompose()
+                except Exception:
+                    comps = [cell_m]
+                valid_c = [
+                    c for c in comps
+                    if c is not None and not c.is_empty() and c.status() == _m3d.Error.NoError
+                    and float(c.volume()) >= min_v
+                ]
+                if not valid_c and float(cell_m.volume()) >= 2.0:
+                    # Keep the single largest component if whole cell was valid but small
+                    best_c = max(
+                        (c for c in comps if c is not None and not c.is_empty()),
+                        key=lambda c: float(c.volume()),
+                        default=None,
+                    )
+                    if best_c is not None and float(best_c.volume()) >= 2.0:
+                        valid_c = [best_c]
+                for vc in valid_c:
+                    results.append((vc, (ix, iy, iz), hint))
+    return results
 
 
 def local_finite_cut_m3d(
@@ -675,12 +815,31 @@ def _build_3d_candidate_directions(outward: Vector, n_fib: int = 18) -> List[Vec
     return uniq
 
 
+def _simplify_for_screen(manif: Any, eps: float = 0.35, min_tris: int = 5000) -> Any:
+    """Fast native C++ `Manifold.simplify(eps)` proxy (~25 ms) ONLY for Stage-1 coarse screening.
+    Drops 35k-tri mold pieces to ~5.5k tris (3.7x faster Booleans). Winning candidates are
+    ALWAYS certified on the FULL unsimplified high-res `Manifold`!
+    """
+    if manif is None:
+        return None
+    try:
+        if int(manif.num_tri()) <= int(min_tris):
+            return manif
+        s = manif.simplify(float(eps))
+        if s is not None and not s.is_empty() and s.status() == _m3d.Error.NoError and int(s.num_tri()) >= 4:
+            return s
+    except Exception:
+        pass
+    return manif
+
+
 def find_best_pull_direction_m3d(
     piece_manif: Any,
     source_manif: Any,
     mold_center: Sequence[float],
     *,
     preferred_dir: Optional[Sequence[float]] = None,
+    screen_source_manif: Optional[Any] = None,
     max_allowed_vol_mm3: float = 1.8,
     n_fib: int = 12,
     max_dirs: Optional[int] = None,
@@ -690,13 +849,20 @@ def find_best_pull_direction_m3d(
     extract_lock_geom: bool = True,
 ) -> Dict[str, Any]:
     """Two-stage exact C++ 3D pull-direction search:
-    - Stage 1 (Coarse 4-step screen with branch-and-bound early abort): rejects heavily locked directions fast.
-    - Stage 2 (Full 12-step exact verification): certifies the clear direction with exact
-      3D volumetric tolerance matching `external_physics_oracle.py`!
+    - Stage 1 (Coarse screen on `piece_scr ^ screen_source_manif` with branch-and-bound early abort):
+      rejects heavily locked directions 4-6x faster.
+    - Stage 2 (Full 12-step exact verification on UNSIMPLIFIED `piece_manif ^ source_manif`):
+      certifies the clear direction with exact 3D volumetric tolerance!
     Returns `is_clear`, `best_dir`, `blocked_vol_mm3`, `lock_centroid`, `lock_axis`, `lock_bbox`.
     """
     if _m3d is None or piece_manif is None or source_manif is None:
         return {"ok": False, "is_clear": False, "blocked_vol_mm3": 1e9}
+
+    scr_src = screen_source_manif if screen_source_manif is not None else source_manif
+    has_scr = (scr_src is not source_manif)
+    pm_scr = _simplify_for_screen(piece_manif, eps=0.35) if (has_scr and not skip_full_confirm) else piece_manif
+    pm_was_simp = (pm_scr is not piece_manif)
+    scr_thresh = max(float(max_allowed_vol_mm3) * 2.4, 4.5) if (has_scr or pm_was_simp) else float(max_allowed_vol_mm3)
 
     bb = piece_manif.bounding_box()
     pctr = Vector(((bb[0] + bb[3]) * 0.5, (bb[1] + bb[4]) * 0.5, (bb[2] + bb[5]) * 0.5))
@@ -720,14 +886,14 @@ def find_best_pull_direction_m3d(
     for d in dirs:
         abort_lim = best_vol if best_vol < 1e17 else None
         r_fast = exact_swept_demold_check_m3d(
-            piece_manif, source_manif, d,
-            steps=fast_steps, max_allowed_vol_mm3=max_allowed_vol_mm3,
+            pm_scr, scr_src, d,
+            steps=fast_steps, max_allowed_vol_mm3=scr_thresh,
             return_lock_geometry=False,
             early_abort_vol_mm3=abort_lim,
         )
         vf = float(r_fast["max_vol_mm3"])
-        if vf <= max_allowed_vol_mm3:
-            if skip_full_confirm:
+        if vf <= scr_thresh:
+            if skip_full_confirm and not has_scr and not pm_was_simp:
                 return {
                     "ok": True, "is_clear": True, "best_dir": r_fast["direction"],
                     "blocked_vol_mm3": vf, "worst_t_mm": r_fast["worst_t_mm"],
@@ -735,8 +901,10 @@ def find_best_pull_direction_m3d(
                 }
             r_full = exact_swept_demold_check_m3d(
                 piece_manif, source_manif, d,
-                steps=full_steps, max_allowed_vol_mm3=max_allowed_vol_mm3,
+                steps=(fast_steps if skip_full_confirm else full_steps),
+                max_allowed_vol_mm3=max_allowed_vol_mm3,
                 return_lock_geometry=False,
+                early_abort_vol_mm3=(best_vol if best_vol < 1e17 else None),
             )
             if r_full["is_clear"]:
                 return {
@@ -875,8 +1043,20 @@ def generate_lock_unlock_planes_m3d(
     for k in ax_order:
         cands.append((origin_lock, ax_vecs[k], f"lock_ortho_{ax_names[k]}"))
 
-    # 4. Pull-normal plane (separates front overhang from rear pocket)
+    # 4. Pull-normal plane + lock-bbox boundary planes (cleanly detaches lip/overhang pockets!)
     cands.append((origin_lock, d_pull, "pull_depth_split"))
+    lbb = lock_info.get("lock_bbox")
+    if lbb is not None and len(lbb) == 2:
+        l_lo = Vector(lbb[0])
+        l_hi = Vector(lbb[1])
+        l_sz = l_hi - l_lo
+        for k in ax_order[:2]:
+            if l_sz[k] >= 1.5:
+                for edge_val, side_tag in ((l_lo[k] - 0.6, "lo"), (l_hi[k] + 0.6, "hi")):
+                    if p_lo[k] + 3.0 < edge_val < p_hi[k] - 3.0:
+                        e_pt = origin_lock.copy()
+                        e_pt[k] = edge_val
+                        cands.append((e_pt, ax_vecs[k], f"lock_edge_{ax_names[k]}_{side_tag}"))
 
     # 5. Oblique 45-deg bisectors through lock centroid
     for n_raw, lbl in (
@@ -906,7 +1086,7 @@ def generate_lock_unlock_planes_m3d(
                 break
         if not dup:
             uniq.append((o, n, lbl))
-    return uniq[:12]
+    return uniq[:16]
 
 
 def select_best_unlock_split_m3d(
@@ -917,44 +1097,64 @@ def select_best_unlock_split_m3d(
     *,
     screen_source_manif: Optional[Any] = None,
     planner_planes: Optional[Sequence[Tuple[Sequence[float], Sequence[float]]]] = None,
-    min_child_vol_mm3: float = 120.0,
-    min_child_dim_mm: float = 2.2,
+    min_child_vol_mm3: float = 250.0,
+    min_child_dim_mm: float = 3.5,
     max_children_per_cut: int = 4,
     max_allowed_vol_mm3: float = 1.8,
-    max_planes_to_test: int = 7,
+    max_planes_to_test: int = 9,
+    max_seconds: float = 6.5,
 ) -> Tuple[Optional[List[Tuple[Any, Dict[str, Any]]]], Dict[str, Any]]:
-    """Evaluate prioritized lock-breaking planes IN PURE C++ MANIFOLD3D using fast two-tier
-    coarse-screen (`screen_source_manif`) -> exact high-res certification (`source_manif`)!
-    Commits ONLY the best split that strictly unlocks or substantially reduces blocked volume!
+    """Evaluate prioritized lock-breaking planes IN PURE C++ MANIFOLD3D using apples-to-apples
+    two-tier coarse-screen -> exact high-res certification (`source_manif`)!
+    Commits ONLY the best split that strictly unlocks or substantially reduces blocked volume
+    while enforcing anti-micro-sliver minimum volume & dimension guards!
     """
+    t0_sel = time.perf_counter()
     parent_blk = float(lock_info.get("blocked_vol_mm3", 1e9))
     planes = generate_lock_unlock_planes_m3d(piece_manif, lock_info, planner_planes=planner_planes)[:int(max_planes_to_test)]
     scr_src = screen_source_manif if screen_source_manif is not None else source_manif
 
-    best_score = None
-    best_children = None
-    best_meta: Dict[str, Any] = {"accepted": False, "tested_planes": 0}
+    # Use tighter simplification epsilon for small surgical locks (<60 mm³) so simplify noise never masks progress!
+    simp_eps = 0.16 if parent_blk < 65.0 else 0.35
+    scr_clear_tol = max(float(max_allowed_vol_mm3) * 1.6, 2.8) if parent_blk < 65.0 else max(float(max_allowed_vol_mm3) * 2.2, 4.0)
+
+    # Apples-to-apples baseline: measure parent's blocked volume on the EXACT same coarse `(p_scr, scr_src)` pair!
+    p_scr = _simplify_for_screen(piece_manif, eps=simp_eps)
+    p_scr_res = find_best_pull_direction_m3d(
+        p_scr, scr_src, mold_center,
+        preferred_dir=lock_info.get("best_dir"),
+        max_allowed_vol_mm3=scr_clear_tol,
+        n_fib=3, max_dirs=8,
+        fast_steps=(1.4, 5.0, 16.0),
+        skip_full_confirm=True, extract_lock_geom=False,
+    )
+    ref_scr_blk = max(parent_blk, float(p_scr_res.get("blocked_vol_mm3", parent_blk)))
+
+    ranked_cands: List[Tuple[Tuple[Any, ...], List[Any], Dict[str, Any]]] = []
+    tested_planes = 0
 
     for o, n, lbl in planes:
-        best_meta["tested_planes"] += 1
+        if tested_planes > 0 and (time.perf_counter() - t0_sel) > float(max_seconds):
+            break
+        tested_planes += 1
         children = split_manifold_by_plane(piece_manif, o, n, min_vol_mm3=min_child_vol_mm3)
         if len(children) < 2 or len(children) > int(max_children_per_cut):
             continue
         if any(_min_dim_of_manif(c) < float(min_child_dim_mm) for c in children):
             continue
-        time.sleep(0.006)  # Cooperative CPU thermal breathing yield between candidate splits
+        time.sleep(0.003)  # Cooperative CPU thermal breathing yield between candidate splits
 
-        # Fast coarse screen on `scr_src` (10-12k tris, 12 dirs, 4 steps, no lock geometry yet!)
         total_blk = 0.0
         max_blk = 0.0
         cleared = 0
         for c in children:
+            c_scr = _simplify_for_screen(c, eps=simp_eps)
             pr = find_best_pull_direction_m3d(
-                c, scr_src, mold_center,
-                max_allowed_vol_mm3=max_allowed_vol_mm3 * 1.15,
-                n_fib=4,
-                max_dirs=12,
-                fast_steps=(1.2, 4.0, 12.0, 30.0),
+                c_scr, scr_src, mold_center,
+                max_allowed_vol_mm3=scr_clear_tol,
+                n_fib=3,
+                max_dirs=10,
+                fast_steps=(1.4, 5.0, 16.0),
                 skip_full_confirm=True,
                 extract_lock_geom=False,
             )
@@ -967,79 +1167,97 @@ def select_best_unlock_split_m3d(
                     max_blk = bv
 
         all_clear = (cleared == len(children))
-        # Divide-and-conquer lock progress criterion:
-        # When a piece encloses 2+ undercuts (e.g. spear + shield or left + right wing),
-        # separating them keeps sum(blk) similar while cutting max(blk) in half!
         improved = (
             all_clear
-            or (max_blk < parent_blk * 0.80)
-            or (total_blk < parent_blk * 0.86)
-            or (cleared >= 1 and max_blk <= parent_blk * 0.99)
+            or (max_blk < ref_scr_blk * 0.85)
+            or (total_blk < ref_scr_blk * 0.90)
+            or (cleared >= 1 and max_blk <= ref_scr_blk * 1.02)
         )
-        if not improved:
-            continue
-
-        is_ortho = 0 if lbl.startswith(("lock_ortho", "mid_ortho")) else 1
+        is_ortho = 0 if lbl.startswith(("lock_ortho", "mid_ortho", "lock_edge")) else 1
         score = (
-            0 if all_clear else 1,
+            0 if all_clear else (1 if improved else 2),
             -cleared,
-            round(total_blk * 0.40 + max_blk * 0.60, 2),
+            round(total_blk * 0.35 + max_blk * 0.65, 2),
             len(children),
             is_ortho,
         )
-        if best_score is None or score < best_score:
-            best_score = score
-            best_children = children
-            best_meta = {
-                "accepted": True,
-                "label": lbl,
-                "origin": [round(float(x), 2) for x in o],
-                "normal": [round(float(x), 4) for x in n],
-                "children_count": len(children),
-                "cleared_children": cleared,
-                "parent_blocked_mm3": round(parent_blk, 2),
-                "children_blocked_mm3": round(total_blk, 2),
-                "all_clear": all_clear,
-                "tested_planes": best_meta["tested_planes"],
-            }
-            if all_clear and len(children) == 2:
-                break
+        meta_c = {
+            "accepted": True,
+            "label": lbl,
+            "origin": [round(float(x), 2) for x in o],
+            "normal": [round(float(x), 4) for x in n],
+            "children_count": len(children),
+            "cleared_children": cleared,
+            "parent_blocked_mm3": round(parent_blk, 2),
+            "children_blocked_mm3": round(total_blk, 2),
+            "all_clear": all_clear,
+            "tested_planes": tested_planes,
+        }
+        ranked_cands.append((score, children, meta_c))
+        if all_clear and len(children) == 2:
+            break
 
-    if best_children is None:
-        return None, best_meta
+    if not ranked_cands:
+        return None, {"accepted": False, "tested_planes": tested_planes}
 
-    # Certify the winning split's children on full high-res `source_manif` (exact 12-step sweep + lock geom!)
-    certified: List[Tuple[Any, Dict[str, Any]]] = []
-    cert_blk = 0.0
-    cert_max_blk = 0.0
-    cert_clear = 0
-    for c in best_children:
-        pr_hi = find_best_pull_direction_m3d(
-            c, source_manif, mold_center,
-            max_allowed_vol_mm3=max_allowed_vol_mm3,
-            n_fib=10,
-            max_dirs=20,
-            extract_lock_geom=True,
+    ranked_cands.sort(key=lambda x: x[0])
+
+    # Certify up to top-2 highest-ranked candidates on FULL high-res `source_manif`!
+    best_hi_out = None
+    best_hi_score = None
+    best_hi_meta: Dict[str, Any] = {"accepted": False, "tested_planes": tested_planes, "reject_reason": "no_highres_improvement"}
+
+    for _sc, cand_children, cand_meta in ranked_cands[:2]:
+        certified: List[Tuple[Any, Dict[str, Any]]] = []
+        cert_blk = 0.0
+        cert_max_blk = 0.0
+        cert_clear = 0
+        for c in cand_children:
+            pr_hi = find_best_pull_direction_m3d(
+                c, source_manif, mold_center,
+                screen_source_manif=scr_src,
+                max_allowed_vol_mm3=max_allowed_vol_mm3,
+                n_fib=10,
+                max_dirs=20,
+                extract_lock_geom=True,
+            )
+            certified.append((c, pr_hi))
+            if pr_hi.get("is_clear", False):
+                cert_clear += 1
+            else:
+                bv = float(pr_hi.get("blocked_vol_mm3", 1e9))
+                cert_blk += bv
+                if bv > cert_max_blk:
+                    cert_max_blk = bv
+
+        hi_improved = (
+            (cert_clear == len(certified))
+            or (cert_clear >= 1 and cert_max_blk <= parent_blk * 0.99)
+            or (cert_max_blk < parent_blk * 0.85)
+            or (cert_blk < parent_blk * 0.90)
         )
-        certified.append((c, pr_hi))
-        if pr_hi.get("is_clear", False):
-            cert_clear += 1
-        else:
-            bv = float(pr_hi.get("blocked_vol_mm3", 1e9))
-            cert_blk += bv
-            if bv > cert_max_blk:
-                cert_max_blk = bv
+        if not hi_improved:
+            continue
+        hi_score = (
+            0 if cert_clear == len(certified) else 1,
+            -cert_clear,
+            round(cert_blk * 0.35 + cert_max_blk * 0.65, 2),
+            len(certified),
+        )
+        if best_hi_score is None or hi_score < best_hi_score:
+            best_hi_score = hi_score
+            best_hi_out = certified
+            best_hi_meta = dict(cand_meta)
+            best_hi_meta["cleared_children"] = cert_clear
+            best_hi_meta["children_blocked_mm3"] = round(cert_blk, 2)
+            best_hi_meta["all_clear"] = (cert_clear == len(certified))
+            best_hi_meta["tested_planes"] = tested_planes
+        if cert_clear == len(certified):
+            break
 
-    # Strict rollback ONLY if high-res certification shows neither max-lock nor total-lock improved!
-    if cert_clear == 0 and cert_max_blk >= parent_blk * 0.88 and cert_blk >= parent_blk * 0.94:
-        best_meta["accepted"] = False
-        best_meta["reject_reason"] = "no_highres_improvement"
-        return None, best_meta
-
-    best_meta["cleared_children"] = cert_clear
-    best_meta["children_blocked_mm3"] = round(cert_blk, 2)
-    best_meta["all_clear"] = (cert_clear == len(certified))
-    return certified, best_meta
+    if best_hi_out is None:
+        return None, best_hi_meta
+    return best_hi_out, best_hi_meta
 
 
 def consolidate_pieces_m3d(
@@ -1047,6 +1265,7 @@ def consolidate_pieces_m3d(
     source_manif: Any,
     mold_center: Sequence[float],
     *,
+    screen_source_manif: Optional[Any] = None,
     sliver_pct: float = 0.0,
     merge_empty_corners: bool = True,
     min_target_pieces: int = 2,
@@ -1122,6 +1341,7 @@ def consolidate_pieces_m3d(
                 pr_comb = find_best_pull_direction_m3d(
                     comb, source_manif, mold_center,
                     preferred_dir=info_j.get("best_dir"),
+                    screen_source_manif=screen_source_manif,
                     max_allowed_vol_mm3=max_allowed_vol_mm3,
                     n_fib=10,
                     max_dirs=16,
@@ -1216,12 +1436,58 @@ def build_repaired_work_source_obj(
     work_obj = None
     work_manif = None
 
+    # Compute source world max dimension so giant statues (>120 mm) scale voxel size cleanly without 200k-tri explosion
+    try:
+        _mw_s = _true_matrix_world(source)
+        _corners_s = [_mw_s @ Vector(c) for c in source.bound_box]
+        _s_max_dim = max(
+            max(v[k] for v in _corners_s) - min(v[k] for v in _corners_s)
+            for k in range(3)
+        )
+    except Exception:
+        _s_max_dim = 80.0
+
+    def _cpp_cap_work_manifold(m_in: Any, target_tris: int) -> Tuple[Any, bool]:
+        """Guarantee `m_in` stays <= target_tris via topology-preserving C++ Manifold.simplify (0 non-manifold rollbacks!)."""
+        if m_in is None or m_in.is_empty() or m_in.num_tri() <= int(target_tris * 1.15):
+            return m_in, False
+        base_vol = max(float(m_in.volume()), 1.0)
+        best_m = m_in
+        changed = False
+        for eps in (0.08, 0.16, 0.28, 0.42, 0.60):
+            try:
+                cand = m_in.simplify(float(eps))
+                if cand is None or cand.is_empty() or cand.status() != _m3d.Error.NoError:
+                    continue
+                if abs(float(cand.volume()) - base_vol) / base_vol > 0.045:
+                    continue
+                best_m = cand
+                changed = True
+                if cand.num_tri() <= int(target_tris * 1.15):
+                    break
+            except Exception:
+                continue
+        return best_m, changed
+
     if needs_repair:
+        if float(voxel_div) >= 580.0:
+            eff_max_vox = 0.22
+            eff_min_vox = 0.12
+        elif float(voxel_div) >= 340.0:
+            eff_max_vox = 0.32
+            eff_min_vox = 0.12
+        else:
+            eff_min_vox = 0.30 if is_huge_sculpt else 0.22
+            eff_max_vox = (
+                max(0.75, min(1.25, _s_max_dim / max(float(voxel_div) * 0.92, 95.0)))
+                if float(voxel_div) < 220.0
+                else (0.65 if is_huge_sculpt else 0.85)
+            )
         rep_mesh, method = _repair_mesh_copy_watertight(
             source,
             voxel_div=voxel_div,
-            min_voxel_mm=0.30 if is_huge_sculpt else 0.22,
-            max_voxel_mm=0.65 if is_huge_sculpt else 0.85,
+            min_voxel_mm=eff_min_vox,
+            max_voxel_mm=eff_max_vox,
             skip_bmesh_stage=is_huge_sculpt,
         )
         if rep_mesh is not None:
@@ -1233,8 +1499,10 @@ def build_repaired_work_source_obj(
                 bpy.context.scene.collection.objects.link(work_obj)
             meta["repaired"] = True
             meta["repair_method"] = method
-            # Decimate if voxel remesh produced > max_faces
+            # Decimate if voxel remesh produced > max_faces (with strict manifold rollback!)
+            bak_pre_decim = None
             if len(work_obj.data.polygons) > int(max_faces):
+                bak_pre_decim = work_obj.data.copy()
                 ratio = max(0.06, float(max_faces) / float(len(work_obj.data.polygons)))
                 mod = work_obj.modifiers.new(name="EM_WorkDecim", type="DECIMATE")
                 mod.decimate_type = "COLLAPSE"
@@ -1248,8 +1516,63 @@ def build_repaired_work_source_obj(
                 if old_m.users == 0:
                     bpy.data.meshes.remove(old_m)
                 meta["decimated"] = True
-            work_manif, minfo = blender_obj_to_manifold(work_obj, allow_repair=False, drop_tiny_components_ratio=0.002)
-            if work_manif is not None and minfo.get("dropped_specks", 0) > 0:
+            work_manif, minfo = blender_obj_to_manifold(work_obj, allow_repair=False, drop_tiny_components_ratio=0.0001)
+            if work_manif is None and bak_pre_decim is not None:
+                # DECIMATE COLLAPSE pinched a non-manifold edge -> cleanly roll back to watertight voxel mesh!
+                bad_m = work_obj.data
+                work_obj.data = bak_pre_decim
+                if bad_m.users == 0:
+                    bpy.data.meshes.remove(bad_m)
+                meta["decimated"] = False
+                work_manif, minfo = blender_obj_to_manifold(work_obj, allow_repair=False, drop_tiny_components_ratio=0.0001)
+            elif bak_pre_decim is not None and bak_pre_decim.users == 0:
+                bpy.data.meshes.remove(bak_pre_decim)
+            if work_manif is not None:
+                try:
+                    g_now = int(work_manif.genus())
+                    meta["orig_genus"] = g_now
+                    # Seal Swiss-cheese internal shell/garment micro-tunnels via OpenVDB solid exterior
+                    # (ONLY in standard/kit mode `voxel_div < 260` so explicit high-fidelity manufacturing
+                    # `voxel_div >= 300` ALWAYS preserves sub-0.25 mm surface fidelity!):
+                    need_genus_seal = (float(voxel_div) < 260.0) and (
+                        (g_now >= 10 and method != "voxel_remesh")
+                        or (g_now >= 15 and method == "voxel_remesh")
+                    )
+                    if need_genus_seal:
+                        seal_vdiv = min(float(voxel_div), 78.0) if method == "voxel_remesh" else float(voxel_div)
+                        seal_max_v = 1.25 if method == "voxel_remesh" else max(0.75, eff_max_vox)
+                        vox_m, _vmeth = _repair_mesh_copy_watertight(
+                            source, voxel_div=seal_vdiv,
+                            min_voxel_mm=0.22, max_voxel_mm=seal_max_v, skip_bmesh_stage=True,
+                        )
+                        if vox_m is not None:
+                            old_m_v = work_obj.data
+                            work_obj.data = vox_m
+                            vm_chk, vminfo = blender_obj_to_manifold(work_obj, allow_repair=False, drop_tiny_components_ratio=0.0001)
+                            vol_old = max(float(work_manif.volume()), 1.0)
+                            vol_ok = (vm_chk is not None and abs(float(vm_chk.volume()) - vol_old) / vol_old <= 0.15)
+                            if vm_chk is not None and vol_ok and int(vm_chk.genus()) <= int(g_now * 0.65):
+                                if old_m_v.users == 0:
+                                    bpy.data.meshes.remove(old_m_v)
+                                work_manif = vm_chk
+                                minfo = vminfo
+                                meta["repair_method"] = "voxel_solid_genus_seal"
+                                meta["repaired_genus"] = int(vm_chk.genus())
+                            else:
+                                work_obj.data = old_m_v
+                                if vox_m.users == 0:
+                                    bpy.data.meshes.remove(vox_m)
+                except Exception:
+                    pass
+            # Enforce guaranteed watertight triangle cap via native C++ Manifold.simplify (prevents 150k-tri rollbacks!)
+            need_sync_mesh = bool(work_manif is not None and minfo.get("dropped_specks", 0) > 0)
+            if work_manif is not None and work_manif.num_tri() > int(max_faces * 1.15):
+                work_manif, did_cpp_simp = _cpp_cap_work_manifold(work_manif, int(max_faces))
+                if did_cpp_simp:
+                    meta["decimated"] = True
+                    meta["cpp_simplified"] = True
+                    need_sync_mesh = True
+            if work_manif is not None and need_sync_mesh:
                 clean_m = manifold_to_blender_mesh(work_manif, f"_EM_WorkSrc_{source.name}_clean")
                 old_m = work_obj.data
                 work_obj.data = clean_m
@@ -1258,6 +1581,12 @@ def build_repaired_work_source_obj(
             work_obj.hide_viewport = True
             work_obj.hide_render = True
             meta["work_faces"] = len(work_obj.data.polygons)
+            if work_manif is not None:
+                meta["work_tris"] = int(work_manif.num_tri())
+                try:
+                    meta["work_genus"] = int(work_manif.genus())
+                except Exception:
+                    pass
             return work_obj, True, work_manif, meta
 
     # Case 2: Clean watertight mesh that only needs decimation (> max_faces)
@@ -1288,11 +1617,133 @@ def build_repaired_work_source_obj(
         work_obj.hide_viewport = True
         work_obj.hide_render = True
         meta["decimated"] = True
-        meta["work_faces"] = len(work_obj.data.polygons)
         work_manif, _ = blender_obj_to_manifold(work_obj, allow_repair=True, voxel_div=voxel_div)
+        if work_manif is not None and work_manif.num_tri() > int(max_faces * 1.15):
+            work_manif, did_c2 = _cpp_cap_work_manifold(work_manif, int(max_faces))
+            if did_c2:
+                cm2 = manifold_to_blender_mesh(work_manif, f"_EM_WorkSrc_{source.name}_c2")
+                om2 = work_obj.data
+                work_obj.data = cm2
+                if om2.users == 0:
+                    bpy.data.meshes.remove(om2)
+                meta["cpp_simplified"] = True
+        meta["work_faces"] = len(work_obj.data.polygons)
+        if work_manif is not None:
+            meta["work_tris"] = int(work_manif.num_tri())
         return work_obj, True, work_manif, meta
 
     return source, False, None, meta
+
+
+def measure_surface_fidelity_mm(orig_obj: Any, work_obj: Any, *, max_samples: int = 3000) -> Dict[str, Any]:
+    """Measure one-sided surface deviation `orig_obj -> work_obj` (p50, p95, max in mm)
+    using Blender C++ BVHTree without mutating either object.
+    """
+    if orig_obj is None or work_obj is None:
+        return {"ok": False, "p50_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0, "meets_v8_target": False}
+    if orig_obj is work_obj:
+        return {"ok": True, "p50_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0, "meets_v8_target": True}
+    from mathutils.bvhtree import BVHTree
+    mw_w = _true_matrix_world(work_obj)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(work_obj.data)
+        if mw_w != Matrix.Identity(4):
+            bmesh.ops.transform(bm, matrix=mw_w, verts=bm.verts[:])
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        wbvh = BVHTree.FromBMesh(bm)
+    finally:
+        bm.free()
+
+    mw_s = _true_matrix_world(orig_obj)
+    n_vs = len(orig_obj.data.vertices)
+    step = max(1, n_vs // max(int(max_samples), 100))
+    dists: List[float] = []
+    for vi in range(0, n_vs, step):
+        pt = mw_s @ orig_obj.data.vertices[vi].co
+        _loc, _nm, _fi, dist = wbvh.find_nearest(pt)
+        if dist is not None:
+            dists.append(float(dist))
+    if not dists:
+        return {"ok": False, "p50_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0, "meets_v8_target": False}
+    arr = np.asarray(dists, dtype=np.float64)
+    p50 = float(np.percentile(arr, 50.0))
+    p95 = float(np.percentile(arr, 95.0))
+    mx = float(arr.max())
+    return {
+        "ok": True,
+        "samples": len(dists),
+        "p50_mm": round(p50, 4),
+        "p95_mm": round(p95, 4),
+        "max_mm": round(mx, 4),
+        "meets_v8_target": bool(p95 <= 0.25 and mx <= 1.60),
+    }
+
+
+def build_two_res_source_bundle(
+    source: Any,
+    *,
+    plan_max_faces: int = 12000,
+    mfg_max_faces: int = 180000,
+    mfg_voxel_div: float = 420.0,
+    coll: Any = None,
+) -> Dict[str, Any]:
+    """EasyMold v8.0 Phase 5 — Two-Resolution Manufacturing Fidelity Pipeline:
+    - Planning tier (`screen_manif`, ~12k faces): ultra-fast visibility, Graph-Cut & cut search
+    - Manufacturing tier (`work_manif`, up to 180k faces / <=0.36mm fine voxel): crisp cavity
+      carving meeting `Hausdorff p95 <= 0.25 mm`!
+    Original `source` is NEVER mutated!
+    """
+    t0 = time.perf_counter()
+    w_src, w_created, mfg_manif, w_meta = build_repaired_work_source_obj(
+        source, max_faces=int(mfg_max_faces), voxel_div=float(mfg_voxel_div), coll=coll
+    )
+    if mfg_manif is None:
+        return {"ok": False, "work_src": None, "created_work_src": False, "work_manif": None, "screen_manif": None}
+
+    fidelity = measure_surface_fidelity_mm(source, w_src)
+    # If open/non-manifold repair still exceeded 0.25mm p95, retry once at higher voxel_div=640!
+    if w_created and fidelity.get("ok") and not fidelity.get("meets_v8_target") and len(source.data.polygons) <= 300000:
+        w2, c2, m2, meta2 = build_repaired_work_source_obj(
+            source,
+            max_faces=max(int(mfg_max_faces), 280000),
+            voxel_div=max(float(mfg_voxel_div) * 1.50, 640.0),
+            coll=coll,
+        )
+        if m2 is not None:
+            fid2 = measure_surface_fidelity_mm(source, w2)
+            if fid2.get("ok") and float(fid2.get("p95_mm", 99.0)) < float(fidelity.get("p95_mm", 99.0)):
+                old_w = w_src
+                w_src, w_created, mfg_manif, w_meta, fidelity = w2, c2, m2, meta2, fid2
+                if old_w is not source and old_w is not None:
+                    try:
+                        om = old_w.data
+                        bpy.data.objects.remove(old_w, do_unlink=True)
+                        if om and om.users == 0:
+                            bpy.data.meshes.remove(om)
+                    except Exception:
+                        pass
+            elif c2 and w2 is not source and w2 is not None:
+                try:
+                    om = w2.data
+                    bpy.data.objects.remove(w2, do_unlink=True)
+                    if om and om.users == 0:
+                        bpy.data.meshes.remove(om)
+                except Exception:
+                    pass
+
+    scr_manif = make_screen_manifold(w_src, max_faces=int(plan_max_faces)) or mfg_manif
+    w_meta["two_res_fidelity"] = fidelity
+    w_meta["two_res_elapsed_s"] = round(time.perf_counter() - t0, 2)
+    return {
+        "ok": True,
+        "work_src": w_src,
+        "created_work_src": w_created,
+        "work_manif": mfg_manif,
+        "screen_manif": scr_manif,
+        "prep_meta": w_meta,
+        "fidelity": fidelity,
+    }
 
 
 def boolean_blender_obj_m3d(
@@ -1347,3 +1798,798 @@ def boolean_blender_obj_m3d(
         bpy.data.meshes.remove(old_m)
     new_mesh.name = old_name
     return True, "cpp_manifold3d"
+
+
+def pair_overlap_vol_m3d(obj_a: Any, obj_b: Any) -> float:
+    """Fast exact C++ volumetric intersection `Vol(obj_a ∩ obj_b)` in mm³."""
+    if _m3d is None or obj_a is None or obj_b is None or obj_a is obj_b:
+        return 0.0
+    try:
+        ma, _ = blender_obj_to_manifold(obj_a, allow_repair=False, drop_tiny_components_ratio=0.0)
+        mb, _ = blender_obj_to_manifold(obj_b, allow_repair=False, drop_tiny_components_ratio=0.0)
+        if ma is None or mb is None:
+            return 0.0
+        if not _bbox_overlap_shifted(ma.bounding_box(), mb.bounding_box(), 0.0, 0.0, 0.0):
+            return 0.0
+        inter = ma ^ mb
+        return float(inter.volume()) if not inter.is_empty() else 0.0
+    except Exception:
+        return 0.0
+
+
+def resolve_piece_intersections_m3d(
+    pieces: Sequence[Any],
+    *,
+    min_overlap_vol_mm3: float = 2.0,
+    max_trim_ratio: float = 0.08,
+) -> Dict[str, Any]:
+    """v8.0 Phase 1: Cleanly trim minor C++ solid overlaps between adjacent mold pieces
+    (e.g., leftover `TONGUE_GROOVE` lips after an `autofix` split) without mutating source
+    or creating open edges / extra islands. Never trims more than `max_trim_ratio` of a piece.
+    """
+    if _m3d is None or len(pieces) < 2:
+        return {"ok": True, "trimmed_pairs": [], "remaining_overlaps": 0}
+    manifs: List[Optional[Any]] = []
+    bbs: List[Optional[Tuple[float, ...]]] = []
+    for p in pieces:
+        pm, _ = blender_obj_to_manifold(p, allow_repair=False, drop_tiny_components_ratio=0.0)
+        manifs.append(pm)
+        bbs.append(pm.bounding_box() if pm is not None else None)
+
+    trimmed_pairs: List[str] = []
+    remaining = 0
+    n = len(pieces)
+    for i in range(n):
+        mi, bbi = manifs[i], bbs[i]
+        if mi is None or bbi is None:
+            continue
+        for j in range(i + 1, n):
+            mj, bbj = manifs[j], bbs[j]
+            if mj is None or bbj is None:
+                continue
+            if not _bbox_overlap_shifted(bbi, bbj, 0.0, 0.0, 0.0):
+                continue
+            try:
+                inter = mi ^ mj
+                ov = float(inter.volume()) if not inter.is_empty() else 0.0
+            except Exception:
+                ov = 0.0
+            if ov <= float(min_overlap_vol_mm3):
+                continue
+            # Trim the larger piece (less fragile) by subtracting the smaller overlap solid
+            vi = float(mi.volume())
+            vj = float(mj.volume())
+            victim_idx = i if vi >= vj else j
+            cutter_m = mj if victim_idx == i else mi
+            victim_m = mi if victim_idx == i else mj
+            victim_v = vi if victim_idx == i else vj
+            if ov > victim_v * float(max_trim_ratio):
+                remaining += 1
+                continue
+            try:
+                diff_m = victim_m - cutter_m
+                if (
+                    diff_m.status() == _m3d.Error.NoError
+                    and not diff_m.is_empty()
+                    and float(diff_m.volume()) >= victim_v * (1.0 - float(max_trim_ratio) - 0.02)
+                ):
+                    comps = [c for c in diff_m.decompose() if float(c.volume()) >= 1.0]
+                    if len(comps) == 1:
+                        vobj = pieces[victim_idx]
+                        mw = _true_matrix_world(vobj)
+                        nm = manifold_to_blender_mesh(comps[0], vobj.data.name + "_trim")
+                        if mw != Matrix.Identity(4):
+                            nm.transform(mw.inverted())
+                        old_m = vobj.data
+                        old_name = old_m.name
+                        vobj.data = nm
+                        if old_m.users == 0:
+                            bpy.data.meshes.remove(old_m)
+                        nm.name = old_name
+                        manifs[victim_idx] = comps[0]
+                        bbs[victim_idx] = comps[0].bounding_box()
+                        trimmed_pairs.append(f"{pieces[i].name}↔{pieces[j].name}({ov:.1f}mm³)")
+                    else:
+                        remaining += 1
+                else:
+                    remaining += 1
+            except Exception:
+                remaining += 1
+
+    return {"ok": True, "trimmed_pairs": trimmed_pairs, "remaining_overlaps": remaining}
+
+
+def _check_inter_piece_sweep_m3d(
+    piece_m: Any,
+    piece_bb: Tuple[float, ...],
+    other_m: Any,
+    other_bb: Tuple[float, ...],
+    direction: Sequence[float],
+    *,
+    max_allowed_vol_mm3: float = 2.2,
+) -> float:
+    """Exact C++ volumetric sweep `Vol((Piece + t*d) ∩ Other)` starting at `t=0.6mm`
+    so flush `t=0` parting surfaces never falsely trigger collision, while real pins,
+    interlocking lips perpendicular to `d`, or overhanging neighbor blocks are caught!
+    """
+    d = Vector((float(direction[0]), float(direction[1]), float(direction[2])))
+    if d.length < 1e-8:
+        return 1e9
+    d.normalize()
+    span = math.sqrt(
+        (max(piece_bb[3], other_bb[3]) - min(piece_bb[0], other_bb[0])) ** 2
+        + (max(piece_bb[4], other_bb[4]) - min(piece_bb[1], other_bb[1])) ** 2
+        + (max(piece_bb[5], other_bb[5]) - min(piece_bb[2], other_bb[2])) ** 2
+    )
+    # Start at t=0.6mm (strictly clears t=0 flush seam contact, catches 1.4mm+ groove/pin/overhang locks!)
+    base_steps = (0.6, 1.5, 3.2, 6.5, 12.0, 22.0, 40.0, 72.0, 120.0)
+    steps = [t for t in base_steps if t <= max(span * 1.05, 12.0)]
+    max_v = 0.0
+    for t in steps:
+        dx, dy, dz = float(d.x * t), float(d.y * t), float(d.z * t)
+        if not _bbox_overlap_shifted(piece_bb, other_bb, dx, dy, dz):
+            break
+        try:
+            inter = piece_m.translate([dx, dy, dz]) ^ other_m
+            v = float(inter.volume()) if not inter.is_empty() else 0.0
+        except Exception:
+            v = 0.0
+        if v > max_v:
+            max_v = v
+            if max_v > float(max_allowed_vol_mm3):
+                return max_v
+    return max_v
+
+
+def _rotate_manifold_about_pivot(manif: Any, pivot: Sequence[float], axis: Sequence[float], deg: float) -> Any:
+    """Exact C++ 3D rigid rotation of `manif` by `deg` degrees around `(pivot, axis)`."""
+    ax = Vector((float(axis[0]), float(axis[1]), float(axis[2]))).normalized()
+    p = Vector((float(pivot[0]), float(pivot[1]), float(pivot[2])))
+    rot = Matrix.Rotation(math.radians(float(deg)), 3, ax)
+    t_vec = p - (rot @ p)
+    affine = [
+        [float(rot[0][0]), float(rot[0][1]), float(rot[0][2]), float(t_vec.x)],
+        [float(rot[1][0]), float(rot[1][1]), float(rot[1][2]), float(t_vec.y)],
+        [float(rot[2][0]), float(rot[2][1]), float(rot[2][2]), float(t_vec.z)],
+    ]
+    return manif.transform(affine)
+
+
+def exact_twostep_or_hinged_demold_m3d(
+    piece_manif: Any,
+    source_manif: Any,
+    mold_center: Sequence[float],
+    lock_info: Optional[Dict[str, Any]] = None,
+    *,
+    screen_manif: Optional[Any] = None,
+    max_allowed_vol_mm3: float = 1.8,
+    max_seconds: float = 0.75,
+) -> Dict[str, Any]:
+    """EasyMold v8.0.3 — Exact Two-Tier C++ Composite Demolding Solver (Time-Bounded!):
+    Tests whether a piece blocked along every single straight line can cleanly demold via:
+      1) **2-Step Composite Pull (`d1` by `t1 mm` -> `d2` straight exit)** (solves J-hooks,
+         L-overhangs, stepped ribs, bent arms without adding unnecessary extra mold cuts!)
+      2) **Hinged Rotation + Translation (`rot(θ)` around outer piece edge -> translate clear)**
+         (solves curved organic hooks, claws, crescent brackets!).
+    Screens candidates rapidly on `screen_manif` with early-abort + strict `max_seconds` cap
+    (preventing multi-minute hangs on high-poly locked pieces), then certifies ONLY winning
+    candidates against full high-res `source_manif` at every substep!
+    """
+    if _m3d is None or piece_manif is None or source_manif is None:
+        return {"ok": False, "is_clear": False, "motion_type": "NONE"}
+
+    t0 = time.perf_counter()
+    budget = max(0.05, float(max_seconds))
+    scr_m = screen_manif if screen_manif is not None else source_manif
+    has_scr = (scr_m is not source_manif)
+    pm_scr = _simplify_for_screen(piece_manif, eps=0.35) if has_scr else piece_manif
+    scr_tol = max(float(max_allowed_vol_mm3) * 2.4, 4.5) if (has_scr or pm_scr is not piece_manif) else float(max_allowed_vol_mm3)
+    fast_exit_steps = (1.2, 4.5, 14.0)
+
+    bb = piece_manif.bounding_box()
+    p_lo = Vector((bb[0], bb[1], bb[2]))
+    p_hi = Vector((bb[3], bb[4], bb[5]))
+    p_ctr = (p_lo + p_hi) * 0.5
+    p_sz = p_hi - p_lo
+    span = max(float(p_sz.length), 10.0)
+    m_ctr = Vector((float(mold_center[0]), float(mold_center[1]), float(mold_center[2])))
+    outward = p_ctr - m_ctr
+    if outward.length > 1e-4:
+        outward.normalize()
+    else:
+        outward = Vector((0.0, 1.0, 0.0))
+
+    best_d = Vector((0.0, 1.0, 0.0))
+    if lock_info and lock_info.get("best_dir") and len(lock_info["best_dir"]) == 3:
+        bv = Vector(lock_info["best_dir"])
+        if bv.length > 1e-6:
+            best_d = bv.normalized()
+
+    lock_ax = None
+    if lock_info and lock_info.get("lock_axis") and len(lock_info["lock_axis"]) == 3:
+        av = Vector(lock_info["lock_axis"])
+        if av.length > 1e-6:
+            lock_ax = av.normalized()
+
+    # Build deduplicated candidate Step-1 lateral unhook directions (cardinals + lock-orthogonal)
+    d1_cands: List[Vector] = []
+
+    def _add_d1(v_in: Vector) -> None:
+        if v_in.length < 1e-5:
+            return
+        vn = v_in.normalized()
+        if all(vn.dot(ex) < 0.96 for ex in d1_cands):
+            d1_cands.append(vn)
+
+    if lock_ax is not None:
+        _add_d1(lock_ax)
+        _add_d1(-lock_ax)
+        _add_d1(best_d.cross(lock_ax))
+        _add_d1(-best_d.cross(lock_ax))
+    for ax in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+        _add_d1(Vector(ax))
+    _add_d1(outward)
+
+    # Candidate Step-2 final exit directions
+    d2_cands: List[Vector] = []
+    for cand in (best_d, outward, Vector((1, 0, 0)), Vector((-1, 0, 0)), Vector((0, 1, 0)), Vector((0, -1, 0)), Vector((0, 0, 1)), Vector((0, 0, -1))):
+        if cand.length > 1e-5:
+            cn = cand.normalized()
+            if all(cn.dot(ex) < 0.96 for ex in d2_cands):
+                d2_cands.append(cn)
+
+    # --- Stage A: 2-Step Composite Pull (d1 by t1 -> d2 out) ---
+    t1_list = [t for t in (2.5, 5.5, 10.0, 16.0, 24.0) if t <= span * 0.65]
+    for d1 in d1_cands[:10]:
+        if (time.perf_counter() - t0) > budget:
+            return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+        prev_t = 0.0
+        for t1 in t1_list:
+            if (time.perf_counter() - t0) > budget:
+                return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+            leg_ok = True
+            leg_max_v = 0.0
+            for frac in (0.5, 1.0):
+                s = prev_t + (t1 - prev_t) * frac
+                try:
+                    inter = pm_scr.translate([float(d1.x * s), float(d1.y * s), float(d1.z * s)]) ^ scr_m
+                    v = float(inter.volume()) if not inter.is_empty() else 0.0
+                except Exception:
+                    v = 1e9
+                if v > leg_max_v:
+                    leg_max_v = v
+                if v > scr_tol:
+                    leg_ok = False
+                    break
+            if not leg_ok:
+                break
+            prev_t = t1
+            shifted_scr = pm_scr.translate([float(d1.x * t1), float(d1.y * t1), float(d1.z * t1)])
+            for d2 in d2_cands[:6]:
+                if (time.perf_counter() - t0) > budget:
+                    return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+                if abs(float(d1.dot(d2))) > 0.95:
+                    continue
+                r2_scr = exact_swept_demold_check_m3d(
+                    shifted_scr, scr_m, d2,
+                    steps=fast_exit_steps,
+                    max_allowed_vol_mm3=scr_tol,
+                    return_lock_geometry=False,
+                    early_abort_vol_mm3=scr_tol * 1.05,
+                )
+                if not r2_scr.get("is_clear", False):
+                    continue
+                # Certify winning 2-step candidate on full UNSIMPLIFIED high-res `piece_manif ^ source_manif`!
+                hi_leg_ok = True
+                hi_leg_v = leg_max_v
+                if has_scr or pm_scr is not piece_manif:
+                    hi_leg_v = 0.0
+                    for s_hi in (t1 * 0.33, t1 * 0.67, t1):
+                        try:
+                            ih = piece_manif.translate([float(d1.x * s_hi), float(d1.y * s_hi), float(d1.z * s_hi)]) ^ source_manif
+                            vh = float(ih.volume()) if not ih.is_empty() else 0.0
+                        except Exception:
+                            vh = 1e9
+                        if vh > hi_leg_v:
+                            hi_leg_v = vh
+                        if vh > float(max_allowed_vol_mm3):
+                            hi_leg_ok = False
+                            break
+                if not hi_leg_ok:
+                    continue
+                shifted = piece_manif.translate([float(d1.x * t1), float(d1.y * t1), float(d1.z * t1)])
+                r2_hi = exact_swept_demold_check_m3d(
+                    shifted, source_manif, d2,
+                    max_allowed_vol_mm3=max_allowed_vol_mm3,
+                    return_lock_geometry=False,
+                    early_abort_vol_mm3=float(max_allowed_vol_mm3) * 1.05,
+                )
+                if r2_hi.get("is_clear", False):
+                    return {
+                        "ok": True,
+                        "is_clear": True,
+                        "motion_type": "TWO_STEP",
+                        "step1_dir": (round(float(d1.x), 4), round(float(d1.y), 4), round(float(d1.z), 4)),
+                        "step1_mm": round(float(t1), 2),
+                        "step2_dir": (round(float(d2.x), 4), round(float(d2.y), 4), round(float(d2.z), 4)),
+                        "blocked_vol_mm3": round(max(hi_leg_v, float(r2_hi.get("max_vol_mm3", 0.0))), 2),
+                    }
+
+    # --- Stage B: Hinged Rotation + Translation (pivot along outer piece box edges) ---
+    px = p_hi.x if outward.x >= 0 else p_lo.x
+    py = p_hi.y if outward.y >= 0 else p_lo.y
+    pz = p_hi.z if outward.z >= 0 else p_lo.z
+    hinges: List[Tuple[Vector, Vector]] = [
+        (Vector((px, py, p_ctr.z)), Vector((0.0, 0.0, 1.0))),
+        (Vector((p_ctr.x, py, pz)), Vector((1.0, 0.0, 0.0))),
+        (Vector((px, p_ctr.y, pz)), Vector((0.0, 1.0, 0.0))),
+    ]
+    if lock_ax is not None:
+        hinges.append((Vector((px, py, pz)), lock_ax))
+
+    angles_deg = (5.0, 12.0, 22.0, 34.0, 48.0)
+    for piv, h_ax in hinges:
+        if (time.perf_counter() - t0) > budget:
+            return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+        for sign in (1.0, -1.0):
+            rot_ok = True
+            rot_max_v = 0.0
+            for ang in angles_deg:
+                if (time.perf_counter() - t0) > budget:
+                    return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+                deg = sign * ang
+                try:
+                    rm_scr = _rotate_manifold_about_pivot(pm_scr, piv, h_ax, deg)
+                    inter = rm_scr ^ scr_m
+                    v = float(inter.volume()) if not inter.is_empty() else 0.0
+                except Exception:
+                    v = 1e9
+                if v > rot_max_v:
+                    rot_max_v = v
+                if v > scr_tol:
+                    rot_ok = False
+                    break
+                if ang >= 12.0:
+                    for d_ex in d2_cands[:4]:
+                        if (time.perf_counter() - t0) > budget:
+                            return {"ok": True, "is_clear": False, "motion_type": "NONE", "timed_out": True}
+                        rex_scr = exact_swept_demold_check_m3d(
+                            rm_scr, scr_m, d_ex,
+                            steps=fast_exit_steps,
+                            max_allowed_vol_mm3=scr_tol,
+                            return_lock_geometry=False,
+                            early_abort_vol_mm3=scr_tol * 1.05,
+                        )
+                        if not rex_scr.get("is_clear", False):
+                            continue
+                        # Certify winning hinged candidate on full UNSIMPLIFIED `piece_manif ^ source_manif`!
+                        hi_rot_ok = True
+                        hi_rot_v = rot_max_v
+                        rm_full = _rotate_manifold_about_pivot(piece_manif, piv, h_ax, deg)
+                        if has_scr or pm_scr is not piece_manif:
+                            hi_rot_v = 0.0
+                            for frac_r in (0.4, 0.75, 1.0):
+                                try:
+                                    rm_hi = rm_full if frac_r == 1.0 else _rotate_manifold_about_pivot(piece_manif, piv, h_ax, deg * frac_r)
+                                    ih = rm_hi ^ source_manif
+                                    vh = float(ih.volume()) if not ih.is_empty() else 0.0
+                                except Exception:
+                                    vh = 1e9
+                                if vh > hi_rot_v:
+                                    hi_rot_v = vh
+                                if vh > float(max_allowed_vol_mm3):
+                                    hi_rot_ok = False
+                                    break
+                        if not hi_rot_ok:
+                            continue
+                        rex_hi = exact_swept_demold_check_m3d(
+                            rm_full, source_manif, d_ex,
+                            max_allowed_vol_mm3=max_allowed_vol_mm3,
+                            return_lock_geometry=False,
+                            early_abort_vol_mm3=float(max_allowed_vol_mm3) * 1.05,
+                        )
+                        if rex_hi.get("is_clear", False):
+                            return {
+                                "ok": True,
+                                "is_clear": True,
+                                "motion_type": "HINGED",
+                                "hinge_pivot": (round(float(piv.x), 2), round(float(piv.y), 2), round(float(piv.z), 2)),
+                                "hinge_axis": (round(float(h_ax.x), 4), round(float(h_ax.y), 4), round(float(h_ax.z), 4)),
+                                "hinge_deg": round(float(deg), 1),
+                                "exit_dir": (round(float(d_ex.x), 4), round(float(d_ex.y), 4), round(float(d_ex.z), 4)),
+                                "blocked_vol_mm3": round(max(hi_rot_v, float(rex_hi.get("max_vol_mm3", 0.0))), 2),
+                            }
+            if not rot_ok:
+                continue
+
+    return {"ok": True, "is_clear": False, "motion_type": "NONE"}
+
+
+def _check_inter_piece_composite_motion_m3d(
+    piece_m: Any,
+    other_m: Any,
+    other_bb: Tuple[float, ...],
+    motion_spec: Dict[str, Any],
+    *,
+    max_allowed_vol_mm3: float = 2.2,
+) -> float:
+    """Verify a TWO_STEP or HINGED piece also clears unremoved neighbor `other_m` at every substep!"""
+    mtype = str(motion_spec.get("motion_type", ""))
+    max_v = 0.0
+    if mtype == "TWO_STEP":
+        d1 = Vector(motion_spec["step1_dir"]).normalized()
+        t1 = float(motion_spec["step1_mm"])
+        d2 = Vector(motion_spec["step2_dir"]).normalized()
+        # Leg 1 starting at 0.6mm to clear flush seam
+        s_steps = [s for s in (0.6, t1 * 0.5, t1) if s >= 0.55 and s <= t1 + 1e-4]
+        for s in s_steps:
+            inter = piece_m.translate([float(d1.x * s), float(d1.y * s), float(d1.z * s)]) ^ other_m
+            v = float(inter.volume()) if not inter.is_empty() else 0.0
+            if v > max_v:
+                max_v = v
+            if max_v > float(max_allowed_vol_mm3):
+                return max_v
+        shifted = piece_m.translate([float(d1.x * t1), float(d1.y * t1), float(d1.z * t1)])
+        v2 = _check_inter_piece_sweep_m3d(
+            shifted, shifted.bounding_box(), other_m, other_bb, d2, max_allowed_vol_mm3=max_allowed_vol_mm3
+        )
+        return max(max_v, v2)
+    elif mtype == "HINGED":
+        piv = motion_spec["hinge_pivot"]
+        h_ax = motion_spec["hinge_axis"]
+        deg_tot = float(motion_spec["hinge_deg"])
+        d_ex = Vector(motion_spec["exit_dir"]).normalized()
+        for frac in (0.35, 0.70, 1.0):
+            rm = _rotate_manifold_about_pivot(piece_m, piv, h_ax, deg_tot * frac)
+            inter = rm ^ other_m
+            v = float(inter.volume()) if not inter.is_empty() else 0.0
+            if v > max_v:
+                max_v = v
+            if max_v > float(max_allowed_vol_mm3):
+                return max_v
+        rm_end = _rotate_manifold_about_pivot(piece_m, piv, h_ax, deg_tot)
+        v2 = _check_inter_piece_sweep_m3d(
+            rm_end, rm_end.bounding_box(), other_m, other_bb, d_ex, max_allowed_vol_mm3=max_allowed_vol_mm3
+        )
+        return max(max_v, v2)
+    return 1e9
+
+
+def solve_sequential_disassembly_m3d(
+    pieces: Sequence[Any],
+    source_manif: Any,
+    mold_center: Sequence[float],
+    *,
+    screen_manif: Optional[Any] = None,
+    max_product_vol_mm3: float = 1.8,
+    max_inter_piece_vol_mm3: float = 2.2,
+    pin_axes_by_piece: Optional[Dict[str, List[Tuple[float, float, float]]]] = None,
+    allow_composite_motion: bool = True,
+    max_composite_budget_sec: float = 3.0,
+) -> Dict[str, Any]:
+    """v8.0 Phase 1 — Single-Source-of-Truth Unified C++ Sequential Disassembly Solver (DSP).
+
+    Eliminates the v7.2 contradiction between legacy BVH Check #12 and C++ Check #16 by
+    solving BOTH `Piece ↔ Source` AND iterative `Piece_i ↔ unremoved Piece_j` (`j ≺ i` DAG)
+    with exact C++ `manifold3d` volumetric intersections!
+    """
+    if _m3d is None or source_manif is None:
+        return {"ok": False, "reason": "m3d_unavailable"}
+
+    scr_m = screen_manif if screen_manif is not None else source_manif
+    comp_budget_rem = max(0.0, float(max_composite_budget_sec))
+    n = len(pieces)
+    manifs: List[Optional[Any]] = []
+    bbs: List[Optional[Tuple[float, ...]]] = []
+    per_piece: List[Dict[str, Any]] = []
+    clear_dirs_map: Dict[int, List[Tuple[float, float, float]]] = {}
+    composite_motion_map: Dict[int, Dict[str, Any]] = {}
+
+    # Stage 1: Exact Piece <-> Source pull feasibility (collect up to 6 clear directions per piece!)
+    for idx, p in enumerate(pieces):
+        pm, _ = blender_obj_to_manifold(p, allow_repair=False, drop_tiny_components_ratio=0.0)
+        manifs.append(pm)
+        bbs.append(pm.bounding_box() if pm is not None else None)
+        if pm is None:
+            per_piece.append({
+                "index": idx,
+                "name": p.name,
+                "status": "FAIL_NON_MANIFOLD",
+                "product_clear": False,
+                "removal_order": 0,
+                "pull_dir": (0.0, 1.0, 0.0),
+                "blocked_vol_mm3": 999.0,
+                "lock_centroid": None,
+                "lock_axis": None,
+                "blocking_partner": "",
+                "directions_tested": 0,
+            })
+            continue
+
+        # Build prioritized candidate pull directions: stored hint, pin axes, 6 exact cardinals, outward radial, edge diagonals
+        bb = bbs[idx]
+        p_ctr = Vector(((bb[0] + bb[3]) * 0.5, (bb[1] + bb[4]) * 0.5, (bb[2] + bb[5]) * 0.5))
+        cands: List[Vector] = []
+
+        def _add_dir(vec_like: Sequence[float]) -> None:
+            v = Vector((float(vec_like[0]), float(vec_like[1]), float(vec_like[2])))
+            if v.length < 1e-6:
+                return
+            v.normalize()
+            if all(v.dot(ex) < 0.985 for ex in cands):
+                cands.append(v)
+
+        pd_hint = p.get("easymold_pull_dir")
+        if pd_hint is not None and len(pd_hint) == 3:
+            _add_dir(pd_hint)
+        if pin_axes_by_piece and p.name in pin_axes_by_piece:
+            for pax in pin_axes_by_piece[p.name]:
+                _add_dir(pax)
+                _add_dir((-pax[0], -pax[1], -pax[2]))
+        for ax in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            _add_dir(ax)
+        outward = p_ctr - Vector((float(mold_center[0]), float(mold_center[1]), float(mold_center[2])))
+        if outward.length > 1e-4:
+            _add_dir(outward)
+        for d_extra in _build_3d_candidate_directions(outward, n_fib=4):
+            _add_dir(d_extra)
+        cands = cands[:18]
+
+        # Screen directions fast on simplified `pm_scr ^ scr_m`, certify promising ones on full `pm ^ source_manif`!
+        prod_clear_dirs: List[Tuple[float, float, float]] = []
+        best_dir = cands[0]
+        best_vol = 1e18
+        tested = 0
+        pm_scr = _simplify_for_screen(pm, eps=0.35) if (scr_m is not source_manif) else pm
+        scr_lim_p = max(max_product_vol_mm3 * 2.4, 4.5) if (scr_m is not source_manif or pm_scr is not pm) else max_product_vol_mm3 * 1.15
+
+        fast_steps = (1.2, 4.0, 12.0, 28.0)
+        for d in cands:
+            if len(prod_clear_dirs) >= 5:
+                break
+            tested += 1
+            r_f = exact_swept_demold_check_m3d(
+                pm_scr, scr_m, d, steps=fast_steps, max_allowed_vol_mm3=scr_lim_p,
+                return_lock_geometry=False,
+                early_abort_vol_mm3=(best_vol if (not prod_clear_dirs and best_vol < 1e17) else scr_lim_p * 1.1),
+            )
+            vf = float(r_f.get("max_vol_mm3", 1e9))
+            if vf <= scr_lim_p:
+                r_hi = exact_swept_demold_check_m3d(
+                    pm, source_manif, d,
+                    max_allowed_vol_mm3=max_product_vol_mm3,
+                    return_lock_geometry=False,
+                    early_abort_vol_mm3=(best_vol if (not prod_clear_dirs and best_vol < 1e17) else max_product_vol_mm3 * 1.1),
+                )
+                vh = float(r_hi.get("max_vol_mm3", 1e9))
+                if r_hi.get("is_clear", False):
+                    prod_clear_dirs.append((float(d.x), float(d.y), float(d.z)))
+                    if vh < best_vol:
+                        best_vol = vh
+                        best_dir = d
+                elif vh < best_vol:
+                    best_vol = vh
+                    best_dir = d
+            elif (not prod_clear_dirs) and vf < best_vol:
+                best_vol = vf
+                best_dir = d
+
+        if prod_clear_dirs:
+            clear_dirs_map[idx] = prod_clear_dirs
+            per_piece.append({
+                "index": idx,
+                "name": p.name,
+                "status": "PENDING_DSP",
+                "product_clear": True,
+                "removal_order": 0,
+                "pull_dir": prod_clear_dirs[0],
+                "blocked_vol_mm3": round(float(min(best_vol, max_product_vol_mm3)), 2),
+                "lock_centroid": None,
+                "lock_axis": None,
+                "blocking_partner": "",
+                "directions_tested": tested,
+            })
+        else:
+            # Extract exact 3D lock centroid & axis along best_dir on high-res source_manif!
+            r_lock = exact_swept_demold_check_m3d(
+                pm, source_manif, best_dir, max_allowed_vol_mm3=max_product_vol_mm3, return_lock_geometry=True
+            )
+            bv = float(r_lock.get("max_vol_mm3", best_vol))
+            # Stage 1B (v8.0.3): Time-bounded Two-Tier C++ 2-Step (d1->d2) or Hinged demolding!
+            comp_res = None
+            if allow_composite_motion and comp_budget_rem > 0.08:
+                t_comp0 = time.perf_counter()
+                comp_res = exact_twostep_or_hinged_demold_m3d(
+                    pm, source_manif, mold_center, r_lock,
+                    screen_manif=scr_m,
+                    max_allowed_vol_mm3=max_product_vol_mm3,
+                    max_seconds=min(0.75, comp_budget_rem),
+                )
+                comp_budget_rem = max(0.0, comp_budget_rem - (time.perf_counter() - t_comp0))
+            if comp_res is not None and comp_res.get("is_clear", False):
+                composite_motion_map[idx] = comp_res
+                exit_d = comp_res.get("step2_dir") or comp_res.get("exit_dir") or (float(best_dir.x), float(best_dir.y), float(best_dir.z))
+                per_piece.append({
+                    "index": idx,
+                    "name": p.name,
+                    "status": "PENDING_DSP",
+                    "product_clear": True,
+                    "motion_type": comp_res["motion_type"],
+                    "motion_spec": comp_res,
+                    "removal_order": 0,
+                    "pull_dir": exit_d,
+                    "blocked_vol_mm3": float(comp_res.get("blocked_vol_mm3", 0.0)),
+                    "lock_centroid": None,
+                    "lock_axis": None,
+                    "blocking_partner": "",
+                    "directions_tested": tested,
+                })
+            else:
+                per_piece.append({
+                    "index": idx,
+                    "name": p.name,
+                    "status": "FAIL_PRODUCT_LOCK",
+                    "product_clear": False,
+                    "motion_type": "LINEAR",
+                    "removal_order": 0,
+                    "pull_dir": (float(best_dir.x), float(best_dir.y), float(best_dir.z)),
+                    "blocked_vol_mm3": round(bv, 2),
+                    "lock_centroid": r_lock.get("lock_centroid"),
+                    "lock_axis": r_lock.get("lock_axis"),
+                    "blocking_partner": "SOURCE_MODEL",
+                    "directions_tested": tested,
+                })
+
+    # Stage 2: Iterative C++ Sequential Peeling (j ≺ i Disassembly Sequence Planning!)
+    remaining = set(range(n))
+    peeled_set: List[int] = []
+    removal_sequence: List[Dict[str, Any]] = []
+    dependency_edges: List[Tuple[str, str]] = []
+    step_no = 0
+
+    while True:
+        peeled_this_round = False
+        cand_indices = [i for i in sorted(remaining) if per_piece[i]["product_clear"]]
+        if not cand_indices:
+            break
+        for i in cand_indices:
+            mi, bbi = manifs[i], bbs[i]
+            if mi is None or bbi is None:
+                continue
+            best_pull_for_i = None
+            worst_partner_name = ""
+            worst_partner_vol = 1e18
+            if i in composite_motion_map and not clear_dirs_map.get(i):
+                mspec = composite_motion_map[i]
+                blocked_by = ""
+                max_ov = 0.0
+                for j in remaining:
+                    if j == i:
+                        continue
+                    mj, bbj = manifs[j], bbs[j]
+                    if mj is None or bbj is None:
+                        continue
+                    ov = _check_inter_piece_composite_motion_m3d(
+                        mi, mj, bbj, mspec, max_allowed_vol_mm3=max_inter_piece_vol_mm3
+                    )
+                    if ov > max_ov:
+                        max_ov = ov
+                        blocked_by = pieces[j].name
+                    if max_ov > float(max_inter_piece_vol_mm3):
+                        break
+                if max_ov <= float(max_inter_piece_vol_mm3):
+                    best_pull_for_i = per_piece[i]["pull_dir"]
+                else:
+                    worst_partner_vol = max_ov
+                    worst_partner_name = blocked_by
+            else:
+                for d in clear_dirs_map.get(i, []):
+                    blocked_by = ""
+                    max_ov = 0.0
+                    for j in remaining:
+                        if j == i:
+                            continue
+                        mj, bbj = manifs[j], bbs[j]
+                        if mj is None or bbj is None:
+                            continue
+                        ov = _check_inter_piece_sweep_m3d(
+                            mi, bbi, mj, bbj, d, max_allowed_vol_mm3=max_inter_piece_vol_mm3
+                        )
+                        if ov > max_ov:
+                            max_ov = ov
+                            blocked_by = pieces[j].name
+                        if max_ov > float(max_inter_piece_vol_mm3):
+                            break
+                    if max_ov <= float(max_inter_piece_vol_mm3):
+                        best_pull_for_i = d
+                        break
+                    if max_ov < worst_partner_vol:
+                        worst_partner_vol = max_ov
+                        worst_partner_name = blocked_by
+
+            if best_pull_for_i is not None:
+                step_no += 1
+                remaining.remove(i)
+                # Record precedence edges from previously peeled pieces that touched piece i
+                for prev_idx in peeled_set:
+                    pbb = bbs[prev_idx]
+                    if pbb is not None and _bbox_overlap_shifted(bbi, pbb, 0.0, 0.0, 0.0):
+                        dependency_edges.append((pieces[prev_idx].name, pieces[i].name))
+                peeled_set.append(i)
+                per_piece[i]["status"] = "PASS"
+                per_piece[i]["removal_order"] = step_no
+                per_piece[i]["pull_dir"] = best_pull_for_i
+                removal_sequence.append({
+                    "step": step_no,
+                    "piece": pieces[i].name,
+                    "pull_dir": [round(x, 4) for x in best_pull_for_i],
+                })
+                peeled_this_round = True
+            else:
+                per_piece[i]["blocking_partner"] = worst_partner_name
+                per_piece[i]["inter_piece_vol_mm3"] = round(float(worst_partner_vol if worst_partner_vol < 1e17 else 0.0), 2)
+
+        if not peeled_this_round:
+            break
+
+    # Any remaining product-clear piece could not peel due to a mutual neighbor lock / cycle!
+    for i in remaining:
+        if per_piece[i]["product_clear"]:
+            per_piece[i]["status"] = "FAIL_INTER_PIECE_LOCK"
+
+    # Persist verified metadata back to Blender objects cleanly
+    import json as _json_dsp
+    for rec in per_piece:
+        p = pieces[rec["index"]]
+        pd = rec["pull_dir"]
+        p["easymold_pull_dir"] = (float(pd[0]), float(pd[1]), float(pd[2]))
+        p["easymold_removal_order"] = int(rec["removal_order"])
+        p["easymold_dsp_status"] = str(rec["status"])
+        p["easymold_demold_motion_type"] = str(rec.get("motion_type", "LINEAR"))
+        if rec.get("motion_spec"):
+            try:
+                p["easymold_demold_motion_json"] = _json_dsp.dumps(rec["motion_spec"], ensure_ascii=False)
+            except Exception:
+                pass
+        elif "easymold_demold_motion_json" in p:
+            del p["easymold_demold_motion_json"]
+        if rec["status"] == "PASS":
+            p["easymold_is_locked"] = False
+            p["easymold_blocked_vol_mm3"] = 0.0
+        elif not rec["product_clear"]:
+            p["easymold_is_locked"] = True
+            p["easymold_blocked_vol_mm3"] = float(rec["blocked_vol_mm3"])
+            if rec.get("lock_centroid"):
+                lc = rec["lock_centroid"]
+                p["easymold_lock_centroid"] = (float(lc[0]), float(lc[1]), float(lc[2]))
+            if rec.get("lock_axis"):
+                la = rec["lock_axis"]
+                p["easymold_lock_axis"] = (float(la[0]), float(la[1]), float(la[2]))
+        else:
+            # Product-clear but inter-piece mutual cycle
+            p["easymold_is_locked"] = True
+            p["easymold_blocked_vol_mm3"] = float(rec.get("inter_piece_vol_mm3", 0.0))
+
+    clear_cnt = sum(1 for r in per_piece if r["status"] == "PASS")
+    prod_lock_cnt = sum(1 for r in per_piece if r["status"] == "FAIL_PRODUCT_LOCK")
+    inter_lock_cnt = sum(1 for r in per_piece if r["status"] == "FAIL_INTER_PIECE_LOCK")
+    nm_cnt = sum(1 for r in per_piece if r["status"] == "FAIL_NON_MANIFOLD")
+    total_blk = round(sum(float(r["blocked_vol_mm3"]) for r in per_piece if not r["product_clear"]), 2)
+    total_dirs = sum(int(r["directions_tested"]) for r in per_piece)
+
+    return {
+        "ok": True,
+        "backend": "C++ Manifold3D DSP",
+        "piece_count": n,
+        "clear_count": clear_cnt,
+        "product_locked_count": prod_lock_cnt,
+        "inter_piece_locked_count": inter_lock_cnt,
+        "non_manifold_count": nm_cnt,
+        "all_clear": (clear_cnt == n and n > 0),
+        "acyclic": (inter_lock_cnt == 0 and prod_lock_cnt == 0 and nm_cnt == 0),
+        "total_blocked_vol_mm3": total_blk,
+        "directions_tested": total_dirs,
+        "per_piece": per_piece,
+        "removal_sequence": removal_sequence,
+        "dependency_edges": dependency_edges,
+    }

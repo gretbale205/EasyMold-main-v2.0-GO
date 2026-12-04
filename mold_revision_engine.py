@@ -256,6 +256,45 @@ def generate_actionable_recommendations(
     return recs
 
 
+def _prune_stale_hardware_helpers(coll: Any, pieces: List[Any]) -> int:
+    """v8.0 Phase 1: Remove duplicate or orphaned hidden pin/seal/mark helper objects
+    so repeated repairs/autofix runs NEVER bloat to 78+ helper objects!
+    """
+    if coll is None or not pieces:
+        return 0
+    p_aabbs = [amo._aabb_world(p) for p in pieces]
+    g_lo = Vector((min(a[0].x for a in p_aabbs), min(a[0].y for a in p_aabbs), min(a[0].z for a in p_aabbs)))
+    g_hi = Vector((max(a[1].x for a in p_aabbs), max(a[1].y for a in p_aabbs), max(a[1].z for a in p_aabbs)))
+    removed = 0
+    seen_pin_centers: Dict[str, List[Vector]] = {"Male": [], "Female": []}
+    for o in list(coll.objects):
+        if o.type != 'MESH' or o in pieces:
+            continue
+        if not (o.name.startswith("EM_Pin_") or o.name.startswith("EM_Seal_") or o.name.startswith("EM_Mark_")):
+            continue
+        olo, ohi = amo._aabb_world(o)
+        oc = (olo + ohi) * 0.5
+        outside = (
+            oc.x < g_lo.x - 10.0 or oc.x > g_hi.x + 10.0
+            or oc.y < g_lo.y - 10.0 or oc.y > g_hi.y + 10.0
+            or oc.z < g_lo.z - 10.0 or oc.z > g_hi.z + 10.0
+        )
+        is_dup = False
+        if o.name.startswith("EM_Pin_"):
+            bucket = "Female" if ("Female" in o.name or "Socket" in o.name) else "Male"
+            if any((oc - prev).length < 1.5 for prev in seen_pin_centers[bucket]):
+                is_dup = True
+            else:
+                seen_pin_centers[bucket].append(oc)
+        if outside or is_dup:
+            om = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if om is not None and om.users == 0:
+                bpy.data.meshes.remove(om)
+            removed += 1
+    return removed
+
+
 def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, Any]:
     """Safely back up current mold and repair open edges, inverted normals, and degenerate faces (FAZ 8)."""
     ctx = context if context is not None else bpy.context
@@ -336,12 +375,17 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
     if real_src is not None and real_src.type == 'MESH' and len(real_src.data.polygons) > 0:
         src_lo, src_hi = amo._aabb_world(real_src)
         try:
-            from mathutils.bvhtree import BVHTree
-            bm_s = bmesh.new()
-            bm_s.from_mesh(real_src.data)
-            bm_s.transform(amo._true_matrix_world(real_src))
-            src_bvh = BVHTree.FromBMesh(bm_s)
-            bm_s.free()
+            if len(real_src.data.polygons) > 120000:
+                from . import mesh_proxy_engine as _mpe
+                _prx = _mpe.get_analysis_proxy(real_src)
+                src_bvh = _prx.bvh if _prx is not None else None
+            else:
+                from mathutils.bvhtree import BVHTree
+                bm_s = bmesh.new()
+                bm_s.from_mesh(real_src.data)
+                bm_s.transform(amo._true_matrix_world(real_src))
+                src_bvh = BVHTree.FromBMesh(bm_s)
+                bm_s.free()
         except Exception:
             src_bvh = None
 
@@ -375,11 +419,16 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                 return False
         return True
 
+    # v8.0 Phase 1: Prune stale/duplicate hidden pin/seal/mark helpers before repairing so repeated
+    # repairs NEVER accumulate 78+ bloated helper objects!
+    pruned_helpers = _prune_stale_hardware_helpers(coll, pieces)
     existing_pins = [o for o in coll.objects if o.name.startswith("EM_Pin_")]
     existing_bolts = [o for o in coll.objects if o.name.startswith("EM_Bolt_")]
     existing_channels = [o for o in coll.objects if o.name.startswith("EM_Pour_") or o.name.startswith("EM_Vent_")]
     added_pins = 0
     added_bolts = 0
+    max_new_pins = 12
+    max_total_pin_objs = max(16, min(32, len(pieces) * 2))
 
     aabbs = [(p, *amo._aabb_world(p)) for p in pieces]
     axis_vecs = [Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))]
@@ -496,13 +545,30 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                 bname = f"EM_Bolt_Tie{'XYZ'[ax_i]}_{tie_idx:02d}"
                 b_obj = amo._create_cylinder_cutter(bname, b0, b1, radius_mm=user_bolt_r, coll=coll)
                 b_obj.hide_viewport = True
+                b_backups = [(hp, hp.data.copy()) for hp in hit_pcs]
+                ok_all_hp = True
                 for hp in hit_pcs:
-                    bm_mod = hp.modifiers.new(name=b_obj.name, type='BOOLEAN')
-                    bm_mod.operation = 'DIFFERENCE'; bm_mod.object = b_obj
-                    touched_for_bake.add(hp)
-                existing_bolts.append(b_obj)
-                added_bolts += 1
-                tie_idx += 1
+                    rb = mold_boolean_engine.safe_boolean(hp, b_obj, "DIFFERENCE", prefer_manifold=True)
+                    if not (rb.ok and utils.open_edges(hp.data) == 0 and symmetric_cut_engine.count_mesh_islands(hp.data) == 1):
+                        ok_all_hp = False
+                        break
+                if ok_all_hp:
+                    for _hp, bak in b_backups:
+                        if bak.users == 0:
+                            bpy.data.meshes.remove(bak)
+                    existing_bolts.append(b_obj)
+                    added_bolts += 1
+                    tie_idx += 1
+                else:
+                    for hp, bak in b_backups:
+                        bad = hp.data
+                        hp.data = bak
+                        if bad.users == 0:
+                            bpy.data.meshes.remove(bad)
+                    _bm = b_obj.data
+                    bpy.data.objects.remove(b_obj, do_unlink=True)
+                    if _bm and _bm.users == 0:
+                        bpy.data.meshes.remove(_bm)
 
     # 2B. Per-Seam Anti-Rotation Registration Pins (2 asymmetric cavity-free pins per seam!) + Local Seam Bolts
     pin_seq = 1
@@ -539,7 +605,7 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
         placed_pts = list(pins_on_seam)
 
         for cu, cv in cand_uvs:
-            if cur_unique >= want_pins:
+            if cur_unique >= want_pins or added_pins >= max_new_pins or len(existing_pins) >= max_total_pin_objs:
                 break
             pin_pt = Vector((0.0, 0.0, 0.0))
             pin_pt[ax_i] = seam_c
@@ -564,17 +630,37 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                 clearance_mm=tol_mm,
                 coll=coll,
             )
-            m_mod = pa.modifiers.new(name=m_obj.name, type='BOOLEAN')
-            m_mod.operation = 'UNION'; m_mod.object = m_obj
-            f_mod = pb.modifiers.new(name=f_obj.name, type='BOOLEAN')
-            f_mod.operation = 'DIFFERENCE'; f_mod.object = f_obj
-            m_obj.hide_viewport = True; f_obj.hide_viewport = True
-            existing_pins.extend([m_obj, f_obj])
-            placed_pts.append(pin_pt)
-            touched_for_bake.update([pa, pb])
-            added_pins += 1
-            pin_seq += 1
-            cur_unique += 1
+            # v8.0 Phase 1: Native C++ manifold3d Boolean with atomic 0-open-edge / single-island rollback!
+            bak_a = pa.data.copy()
+            bak_b = pb.data.copy()
+            ra = mold_boolean_engine.safe_boolean(pa, m_obj, "UNION", prefer_manifold=True)
+            ok_a = ra.ok and utils.open_edges(pa.data) == 0 and symmetric_cut_engine.count_mesh_islands(pa.data) == 1
+            rb = mold_boolean_engine.safe_boolean(pb, f_obj, "DIFFERENCE", prefer_manifold=True) if ok_a else None
+            ok_b = bool(rb and rb.ok and utils.open_edges(pb.data) == 0 and symmetric_cut_engine.count_mesh_islands(pb.data) == 1)
+            if ok_a and ok_b:
+                if bak_a.users == 0:
+                    bpy.data.meshes.remove(bak_a)
+                if bak_b.users == 0:
+                    bpy.data.meshes.remove(bak_b)
+                m_obj.hide_viewport = True; f_obj.hide_viewport = True
+                m_obj.hide_render = True; f_obj.hide_render = True
+                existing_pins.extend([m_obj, f_obj])
+                placed_pts.append(pin_pt)
+                added_pins += 1
+                pin_seq += 1
+                cur_unique += 1
+            else:
+                bad_a, bad_b = pa.data, pb.data
+                pa.data = bak_a; pb.data = bak_b
+                if bad_a.users == 0:
+                    bpy.data.meshes.remove(bad_a)
+                if bad_b.users == 0:
+                    bpy.data.meshes.remove(bad_b)
+                for _tmp_o in (m_obj, f_obj):
+                    _tm = _tmp_o.data
+                    bpy.data.objects.remove(_tmp_o, do_unlink=True)
+                    if _tm and _tm.users == 0:
+                        bpy.data.meshes.remove(_tm)
 
         # If NO bolt (neither perimeter tie-bolt nor local bolt) clamps this seam yet, add a collision-free local seam bolt!
         if not _has_bolt_crossing_seam(existing_bolts, ax_i, u_i, v_i, seam_c, u0, u1, v0, v1):
@@ -620,14 +706,33 @@ def auto_repair_mold(context: Any = None, *, source: Any = None) -> Dict[str, An
                     continue
                 b_obj = amo._create_cylinder_cutter(f"EM_Bolt_S{bolt_seq:03d}", b0, b1, radius_mm=local_bolt_r, coll=coll)
                 b_obj.hide_viewport = True
-                for target_p in (pa, pb):
-                    bm_mod = target_p.modifiers.new(name=b_obj.name, type='BOOLEAN')
-                    bm_mod.operation = 'DIFFERENCE'; bm_mod.object = b_obj
-                existing_bolts.append(b_obj)
-                touched_for_bake.update([pa, pb])
-                added_bolts += 1
-                bolt_seq += 1
-                break
+                b_obj.hide_render = True
+                bak_pa = pa.data.copy()
+                bak_pb = pb.data.copy()
+                ra = mold_boolean_engine.safe_boolean(pa, b_obj, "DIFFERENCE", prefer_manifold=True)
+                ok_a = ra.ok and utils.open_edges(pa.data) == 0 and symmetric_cut_engine.count_mesh_islands(pa.data) == 1
+                rb = mold_boolean_engine.safe_boolean(pb, b_obj, "DIFFERENCE", prefer_manifold=True) if ok_a else None
+                ok_b = bool(rb and rb.ok and utils.open_edges(pb.data) == 0 and symmetric_cut_engine.count_mesh_islands(pb.data) == 1)
+                if ok_a and ok_b:
+                    if bak_pa.users == 0:
+                        bpy.data.meshes.remove(bak_pa)
+                    if bak_pb.users == 0:
+                        bpy.data.meshes.remove(bak_pb)
+                    existing_bolts.append(b_obj)
+                    added_bolts += 1
+                    bolt_seq += 1
+                    break
+                else:
+                    bad_a, bad_b = pa.data, pb.data
+                    pa.data = bak_pa; pb.data = bak_pb
+                    if bad_a.users == 0:
+                        bpy.data.meshes.remove(bad_a)
+                    if bad_b.users == 0:
+                        bpy.data.meshes.remove(bad_b)
+                    _bm = b_obj.data
+                    bpy.data.objects.remove(b_obj, do_unlink=True)
+                    if _bm and _bm.users == 0:
+                        bpy.data.meshes.remove(_bm)
 
     if touched_for_bake:
         amo._bake_hardware_into_pieces(list(touched_for_bake))
@@ -1111,6 +1216,12 @@ def autofix_locked_and_broken_parts(
 
     # Re-index pieces cleanly via two-pass rename so Blender NEVER appends `.001` suffixes!
     final_pcs = sorted(amo.get_group_pieces(coll), key=lambda o: o.name)
+    # v8.0 Phase 1: Prune stale hardware helpers & trim any leftover tongue-groove lip overlaps!
+    _prune_stale_hardware_helpers(coll, final_pcs)
+    if nma.is_available() and len(final_pcs) >= 2:
+        _trim_res = nma.resolve_piece_intersections_m3d(final_pcs, min_overlap_vol_mm3=2.0)
+        if _trim_res.get("trimmed_pairs"):
+            fixed_log.append(f"Dudak/kenar çakışması temizlendi: {len(_trim_res['trimmed_pairs'])} çift")
     gid = str(coll.get(amo.GROUP_UUID_PROP, ""))
     for idx_tmp, p in enumerate(final_pcs, start=1):
         p.name = f"_EM_RenTmp_{idx_tmp:03d}"

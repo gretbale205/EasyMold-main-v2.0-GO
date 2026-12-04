@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Metadata lives in blender_manifest.toml (Blender extension format).
-__version__ = "7.2.0"
+__version__ = "8.3.0"
 bl_info = {
     "name": "EasyMold",
     "author": "Eddy Moncada Garcia",
-    "version": (7, 2, 0),
+    "version": (8, 3, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > EasyMold",
-    "description": "Automated 3D-printable mold engineering, verification & multi-variant optimization",
+    "description": "Autonomous non-planar C++ manifold & hybrid mold engineering platform",
     "category": "Mesh",
 }
 
@@ -17,8 +17,17 @@ if "bpy" in locals():
     import importlib
     importlib.reload(i18n)
     importlib.reload(memory_manager)
+    importlib.reload(native_geometry_bridge)
     importlib.reload(native_mesh_accelerator)
     importlib.reload(mesh_proxy_engine)
+    importlib.reload(visibility_feasibility_engine)
+    importlib.reload(nonplanar_mold_engine)
+    importlib.reload(mold_gallery_30_engine)
+    importlib.reload(character_kit_mold_engine)
+    try:
+        importlib.reload(channel_handle_engine)
+    except NameError:
+        from . import channel_handle_engine
     importlib.reload(exact_swept_oracle)
     importlib.reload(topology_anatomy_analyzer)
     importlib.reload(robust_predicates)
@@ -97,7 +106,7 @@ if "bpy" in locals():
 else:
     import os
     import bpy
-    from . import (i18n, memory_manager, native_mesh_accelerator, mesh_proxy_engine, exact_swept_oracle, topology_anatomy_analyzer, robust_predicates, spatial_index, mold_merge_engine, regional_freeform_mold_engine, adaptive_region_selector, anatomical_region_visualizer, anatomy_cut_planner, geometric_parting_planner, failure_diagnostics, quality_gate_engine, draft_prototype_tester, hybrid_workflow_engine, analysis, collision_engine, demolding_engine,
+    from . import (i18n, memory_manager, native_geometry_bridge, native_mesh_accelerator, mesh_proxy_engine, visibility_feasibility_engine, nonplanar_mold_engine, mold_gallery_30_engine, character_kit_mold_engine, channel_handle_engine, exact_swept_oracle, topology_anatomy_analyzer, robust_predicates, spatial_index, mold_merge_engine, regional_freeform_mold_engine, adaptive_region_selector, anatomical_region_visualizer, anatomy_cut_planner, geometric_parting_planner, failure_diagnostics, quality_gate_engine, draft_prototype_tester, hybrid_workflow_engine, analysis, collision_engine, demolding_engine,
                    parting_line_engine, cutting_engine, multi_part_engine, cut_optimizer,
                    clamping_analysis, fastening_engine, animation_engine,
                    material_profiles, pouring_engine, vent_engine, wall_thickness_engine,
@@ -121,6 +130,10 @@ ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def register():
+    try:
+        native_geometry_bridge.apply_cpu_profile("SAFE_2")
+    except Exception:
+        pass
     bpy.utils.register_preset_path(ADDON_DIR)
     memory_manager.register_depsgraph_invalidation_handler()
     i18n.register()

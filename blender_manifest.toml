@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "easymold"
-version = "7.2.0"
+version = "8.3.0"
 name = "EasyMold"
-tagline = "Direct multi-part C++ manifold & silicone molds for 3D printing"
+tagline = "Autonomous non-planar C++ manifold & hybrid molds for 3D print"
 maintainer = "Eddy Moncada Garcia <eddymoncadagarcia@gmail.com>"
 type = "add-on"
 website = "https://github.com/M1STERS/EasyMold"
@@ -33,6 +33,7 @@ paths_exclude_pattern = [
     "/.superpowers/",
     "/.github/",
     "/TestBlender/",
+    "/testmodel/",
     "/docs/",
     "/tests/",
     "README.md",

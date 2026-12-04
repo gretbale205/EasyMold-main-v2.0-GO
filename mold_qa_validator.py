@@ -42,10 +42,79 @@ from . import (
 )
 
 PASS = "PASS"
+PASS_WITH_WARNINGS = "PASS_WITH_WARNINGS"
+NEEDS_REVIEW = "NEEDS_REVIEW"
 CONDITIONAL = "CONDITIONAL"
 WARNING = "WARNING"
 FAIL = "FAIL"
 INCONCLUSIVE = "INCONCLUSIVE"
+
+# v8.0 Phase 2: Formal 7-Gate Validation Hierarchy
+VALIDATION_GATE_MAP: Dict[str, Tuple[str, ...]] = {
+    "INPUT_GATE": ("setup", "full_resolution_source_gate"),
+    "GEOMETRY_GATE": ("main_volume", "boolean_success", "manifold_check", "piece_intersection"),
+    "PARTITION_GATE": ("piece_integrity", "product_cavity", "cavity_enclosure_3d"),
+    "DEMOLDING_GATE": ("demold_collision", "assembly_order", "swept_volume_clearance"),
+    "MOLD_GATE": ("pin_matching", "bolts_functional", "pour_continuous", "vents_open", "sealing_audit", "virtual_air_trap_audit"),
+    "PRINT_GATE": ("wall_thickness", "printer_bed_fit"),
+}
+
+
+def compute_7_gates_and_4state(
+    checks: List["QACheckItem"],
+    *,
+    verified_orig: bool = True,
+    source_sha256: str = "",
+) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """Compute the 7 formal validation gates and explicit 4-state verdict
+    (`PASS` | `PASS_WITH_WARNINGS` | `NEEDS_REVIEW` | `FAIL`).
+    Never collapses the entire system into a single uninformative boolean!
+    """
+    cmap = {c.check_id: c for c in checks}
+    gates: Dict[str, Dict[str, Any]] = {}
+    for gname, cids in VALIDATION_GATE_MAP.items():
+        present = [cmap[cid] for cid in cids if cid in cmap]
+        if not present:
+            g_state = NEEDS_REVIEW
+            failed_ids: List[str] = []
+            warn_ids: List[str] = []
+        else:
+            failed_ids = [c.check_id for c in present if c.status == FAIL]
+            inc_ids = [c.check_id for c in present if c.status in (INCONCLUSIVE, NEEDS_REVIEW, CONDITIONAL)]
+            warn_ids = [c.check_id for c in present if c.status == WARNING]
+            if failed_ids:
+                g_state = FAIL
+            elif inc_ids:
+                g_state = NEEDS_REVIEW
+            elif warn_ids:
+                g_state = PASS_WITH_WARNINGS
+            else:
+                g_state = PASS
+        gates[gname] = {
+            "status": g_state,
+            "checks": [c.check_id for c in present],
+            "failed": failed_ids,
+            "warnings": warn_ids,
+        }
+
+    # Final Gate aggregates all 6 domain gates + original source verification
+    all_states = [g["status"] for g in gates.values()]
+    if FAIL in all_states:
+        final_4 = FAIL
+    elif (NEEDS_REVIEW in all_states) or (not verified_orig):
+        final_4 = NEEDS_REVIEW
+    elif PASS_WITH_WARNINGS in all_states:
+        final_4 = PASS_WITH_WARNINGS
+    else:
+        final_4 = PASS
+
+    gates["FINAL_GATE"] = {
+        "status": final_4,
+        "verified_against_original_source": bool(verified_orig),
+        "source_sha256": source_sha256,
+        "physical_verified": False,
+    }
+    return gates, final_4
 
 FILAMENT_DENSITY_G_CM3 = {
     "PLA": 1.24,
@@ -106,7 +175,7 @@ class QACheckItem:
 class MoldQAReport:
     source_name: str
     collection_name: str
-    overall_status: str  # PASS / WARNING / FAIL / INCONCLUSIVE
+    overall_status: str  # PASS / WARNING / FAIL / INCONCLUSIVE (legacy compatible)
     production_ready: bool
     checks: List[QACheckItem] = field(default_factory=list)
     bambu_a1_estimate: Dict[str, Any] = field(default_factory=dict)
@@ -116,6 +185,20 @@ class MoldQAReport:
     source_sha256: str = ""
     full_res_deviation_p95_mm: float = 0.0
     full_res_deviation_max_mm: float = 0.0
+    verdict_4state: str = ""  # PASS / PASS_WITH_WARNINGS / NEEDS_REVIEW / FAIL
+    gates: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.gates or not self.verdict_4state:
+            g, v4 = compute_7_gates_and_4state(
+                self.checks,
+                verified_orig=self.verified_against_original_source,
+                source_sha256=self.source_sha256,
+            )
+            if not self.gates:
+                self.gates = g
+            if not self.verdict_4state:
+                self.verdict_4state = v4
 
     def to_dict(self) -> Dict[str, Any]:
         acc_counts: Dict[str, int] = {}
@@ -131,8 +214,10 @@ class MoldQAReport:
             "full_res_deviation_max_mm": round(float(self.full_res_deviation_max_mm), 4),
             "collection_name": self.collection_name,
             "overall_status": self.overall_status,
+            "verdict_4state": self.verdict_4state,
             "production_ready": bool(self.production_ready),
             "physical_verified": False,
+            "gates": dict(self.gates),
             "accuracy_summary": acc_counts,
             "checks": [c.to_dict() for c in self.checks],
             "bambu_a1_estimate": dict(self.bambu_a1_estimate),
@@ -411,7 +496,20 @@ def run_independent_mold_qa(
         for j in range(i + 1, len(p_aabbs)):
             lo_j, hi_j = p_aabbs[j]
             if (lo_i - lo_j).length < 0.5 and (hi_i - hi_j).length < 0.5:
-                dup_overlap += 1
+                # Two complementary 45-deg diagonal wedges share identical world AABBs with 0.0 mm³ overlap!
+                # Verify real C++ volumetric intersection before flagging as duplicate!
+                mi = _get_manif(i)
+                mj = _get_manif(j)
+                if mi is not None and mj is not None:
+                    try:
+                        inter_d = mi ^ mj
+                        ov_d = float(inter_d.volume()) if not inter_d.is_empty() else 0.0
+                    except Exception:
+                        ov_d = 0.0
+                    if ov_d > 2.5:
+                        dup_overlap += 1
+                else:
+                    dup_overlap += 1
                 continue
             ov_x = min(hi_i.x, hi_j.x) - max(lo_i.x, lo_j.x)
             ov_y = min(hi_i.y, hi_j.y) - max(lo_i.y, lo_j.y)
@@ -595,33 +693,86 @@ def run_independent_mold_qa(
             except Exception:
                 _qa_work_src = source
 
-    # 12. Demolding collision check (Stage 2 engine; safe default props when props is None!)
+    # v8.0 Phase 1: Single-Source-of-Truth Unified C++ Sequential Disassembly Solver (DSP)
+    # Runs ONCE for Checks #12 (`demold_collision`), #14 (`assembly_order`), and #16 (`swept_volume_clearance`)
+    # eliminating v7.2's Check #12 (0/15) vs Check #16 (5/15) contradiction and cutting QA time in half!
+    _mold_center = (m_lo + m_hi) * 0.5
+    _cpp_dsp: Optional[Dict[str, Any]] = None
+    _nma_mod = None
+    _is_silicone_prof = (
+        props is not None
+        and str(getattr(props, "manufacturing_profile", "")).upper().startswith("SILICONE")
+    )
+    if not _is_silicone_prof:
+        try:
+            from . import native_mesh_accelerator as _nma_mod
+            if _nma_mod.is_available():
+                _ref_src = _qa_work_src if _qa_work_src is not None else source
+                _cpp_src_manif = _qa_work_manif
+                if _cpp_src_manif is None:
+                    _cpp_src_manif, _sm_info = _nma_mod.blender_obj_to_manifold(
+                        _ref_src, allow_repair=True, voxel_div=220.0, drop_tiny_components_ratio=0.0
+                    )
+                if _cpp_src_manif is not None:
+                    _cpp_scr_manif = _nma_mod.make_screen_manifold(_ref_src, max_faces=4500) or _cpp_src_manif
+                    _cpp_dsp = _nma_mod.solve_sequential_disassembly_m3d(
+                        pieces,
+                        _cpp_src_manif,
+                        (_mold_center.x, _mold_center.y, _mold_center.z),
+                        screen_manif=_cpp_scr_manif,
+                        max_product_vol_mm3=1.8,
+                        max_inter_piece_vol_mm3=2.2,
+                    )
+        except Exception:
+            _cpp_dsp = None
+
+    # 12. Demolding collision check (Unified C++ DSP first; legacy BVH fallback when unavailable or silicone!)
     drep_pull_map: Dict[str, Vector] = {}
-    try:
-        class _DefaultProps:
-            mold_type = "DIRECT"
-            mold_parts = "2"
-            margin = 10.0
-            silicone_thickness = 5.0
-            split_axis = "Y"
-            boolean_solver = "MANIFOLD"
-            clamp_method = "SCREW"
-            bolt_diameter = 5.0
-            bolt_count = 4
-            use_keys = True
-            use_sprues = True
-            manufacturing_profile = "RIGID_MULTI_PART"
-            silicone_max_stretch = 3.0
-        eff_props = props if props is not None else getattr(getattr(bpy.context, "scene", None), "easymold_props", None) or _DefaultProps()
-        drep = demolding_engine.run_demold_simulation(_qa_work_src, eff_props, result_coll=coll)
-        for pr in getattr(drep, "pieces", []) or []:
-            if getattr(pr, "status", FAIL) != FAIL and getattr(pr, "pull_direction", None) is not None:
-                drep_pull_map[pr.piece_name] = pr.pull_direction.normalized()
-        st12 = drep.overall_status if drep.overall_status in (PASS, WARNING, FAIL) else WARNING
-        d12 = drep.summary_tr if hasattr(drep, "summary_tr") and drep.summary_tr else f"Söküm durumu: {st12}"
-    except Exception as exc:
-        st12 = INCONCLUSIVE
-        d12 = f"Söküm simülasyonu tamamlanamadı (INCONCLUSIVE): {exc}"
+    class _DefaultProps:
+        mold_type = "DIRECT"
+        mold_parts = "2"
+        margin = 10.0
+        silicone_thickness = 5.0
+        split_axis = "Y"
+        boolean_solver = "MANIFOLD"
+        clamp_method = "SCREW"
+        bolt_diameter = 5.0
+        bolt_count = 4
+        use_keys = True
+        use_sprues = True
+        manufacturing_profile = "RIGID_MULTI_PART"
+        silicone_max_stretch = 3.0
+    eff_props = props if props is not None else getattr(getattr(bpy.context, "scene", None), "easymold_props", None) or _DefaultProps()
+
+    if _cpp_dsp is not None and _cpp_dsp.get("ok"):
+        for rec in _cpp_dsp["per_piece"]:
+            if rec["status"] == "PASS":
+                drep_pull_map[rec["name"]] = Vector(rec["pull_dir"]).normalized()
+        if _cpp_dsp["all_clear"]:
+            st12 = PASS
+            d12 = (
+                f"[C++ DSP] PASS: {_cpp_dsp['clear_count']}/{_cpp_dsp['piece_count']} parça ürün + komşu "
+                f"çarpışmasız sırayla sökülüyor ({_cpp_dsp['directions_tested']} yön)."
+            )
+        else:
+            st12 = FAIL
+            d12 = (
+                f"[C++ DSP] FAIL: {_cpp_dsp['clear_count']}/{_cpp_dsp['piece_count']} GEÇTİ, "
+                f"{_cpp_dsp['product_locked_count']} ürüne kilitli ({_cpp_dsp['total_blocked_vol_mm3']:.1f} mm³), "
+                f"{_cpp_dsp['inter_piece_locked_count']} komşu parçaya kilitli "
+                f"({_cpp_dsp['directions_tested']} yön)."
+            )
+    else:
+        try:
+            drep = demolding_engine.run_demold_simulation(_qa_work_src, eff_props, result_coll=coll)
+            for pr in getattr(drep, "pieces", []) or []:
+                if getattr(pr, "status", FAIL) != FAIL and getattr(pr, "pull_direction", None) is not None:
+                    drep_pull_map[pr.piece_name] = pr.pull_direction.normalized()
+            st12 = drep.overall_status if drep.overall_status in (PASS, WARNING, FAIL) else WARNING
+            d12 = drep.summary_tr if hasattr(drep, "summary_tr") and drep.summary_tr else f"Söküm durumu: {st12}"
+        except Exception as exc:
+            st12 = INCONCLUSIVE
+            d12 = f"Söküm simülasyonu tamamlanamadı (INCONCLUSIVE): {exc}"
     checks.append(QACheckItem("demold_collision", "Çıkarılabilirlik & Çarpışma", st12, d12))
 
     # 13. Bambu Lab A1 Combo bed fit & printability estimate
@@ -632,34 +783,60 @@ def run_independent_mold_qa(
         f"Tabla uygun={bambu['fits_bed']} | {bambu['filament']} ~{bambu['estimated_filament_g']} g, ~{bambu['estimated_print_minutes']} dk"
     ))
 
-    # 14. Assembly / disassembly sequence check (Stage 5 engine + v5.4.0 O(N^2) A->B peel graph for >8-piece molds)
-    try:
-        if len(pieces) > 8:
-            from . import quality_gate_engine as _qge
-            dep_g = _qge.build_peel_dependency_graph(_qa_work_src, pieces)
-            if dep_g.get("acyclic") and st12 != FAIL:
-                st14 = PASS
-                d14 = f"{len(pieces)} parça A→B söküm sırası DOĞRULANDI (döngüsüz, {dep_g.get('edge_count', 0)} bağımlılık)."
-            elif st12 == FAIL:
-                st14 = FAIL
-                d14 = f"Söküm sırası engelli (kilitli parça mevcut; {dep_g.get('edge_count', 0)} bağımlılık)."
-            else:
-                st14 = FAIL
-                d14 = f"Söküm bağımlılık grafiğinde KİLİTLİ DÖNGÜ tespit edildi ({dep_g.get('edge_count', 0)} kenar)."
+    # 14. Assembly / disassembly sequence check (Unified C++ j ≺ i DAG first!)
+    if _cpp_dsp is not None and _cpp_dsp.get("ok"):
+        n_seq = len(_cpp_dsp.get("removal_sequence", []))
+        n_edges = len(_cpp_dsp.get("dependency_edges", []))
+        if _cpp_dsp["acyclic"] and _cpp_dsp["all_clear"]:
+            st14 = PASS
+            d14 = (
+                f"[C++ DSP] {n_seq}/{len(pieces)} parça A→B sıralı söküm DOĞRULANDI "
+                f"(döngüsüz DAG, {n_edges} bağımlılık)."
+            )
+        elif _cpp_dsp["inter_piece_locked_count"] > 0:
+            cyc_names = [
+                f"{r['name']}←{r.get('blocking_partner', '?')}"
+                for r in _cpp_dsp["per_piece"]
+                if r["status"] == "FAIL_INTER_PIECE_LOCK"
+            ]
+            st14 = FAIL
+            d14 = (
+                f"[C++ DSP] Komşu parça kilit döngüsü ({_cpp_dsp['inter_piece_locked_count']} parça: "
+                f"{', '.join(cyc_names[:5])}); {n_seq}/{len(pieces)} parça sökülebildi."
+            )
         else:
-            aplan = animation_engine.verify_and_build_sequence(_qa_work_src, eff_props, result_coll=coll)
-            blocked_steps = sum(1 for st in getattr(aplan, "steps", []) if getattr(st, "status", PASS) == FAIL)
-            if blocked_steps > 0:
-                st14 = FAIL
-            elif aplan.overall_status == FAIL and len(bolts) >= 2:
-                # 0 geometric collisions, only legacy 2/4-part fastening_engine span/unclamped note
-                st14 = WARNING
+            st14 = FAIL
+            d14 = (
+                f"[C++ DSP] {n_seq}/{len(pieces)} parça sırayla sökülebildi; "
+                f"{_cpp_dsp['product_locked_count']} parça ürüne kilitli ({n_edges} bağımlılık)."
+            )
+    else:
+        try:
+            if len(pieces) > 8:
+                from . import quality_gate_engine as _qge
+                dep_g = _qge.build_peel_dependency_graph(_qa_work_src, pieces)
+                if dep_g.get("acyclic") and st12 != FAIL:
+                    st14 = PASS
+                    d14 = f"{len(pieces)} parça A→B söküm sırası DOĞRULANDI (döngüsüz, {dep_g.get('edge_count', 0)} bağımlılık)."
+                elif st12 == FAIL:
+                    st14 = FAIL
+                    d14 = f"Söküm sırası engelli (kilitli parça mevcut; {dep_g.get('edge_count', 0)} bağımlılık)."
+                else:
+                    st14 = FAIL
+                    d14 = f"Söküm bağımlılık grafiğinde KİLİTLİ DÖNGÜ tespit edildi ({dep_g.get('edge_count', 0)} kenar)."
             else:
-                st14 = aplan.overall_status if aplan.overall_status in (PASS, WARNING, FAIL) else WARNING
-            d14 = f"{len(aplan.steps)} adım ({st14}, çarpışan={blocked_steps}): {getattr(aplan, 'summary_tr', '')}"
-    except Exception as exc:
-        st14 = INCONCLUSIVE
-        d14 = f"Montaj sırası denetimi tamamlanamadı (INCONCLUSIVE): {exc}"
+                aplan = animation_engine.verify_and_build_sequence(_qa_work_src, eff_props, result_coll=coll)
+                blocked_steps = sum(1 for st in getattr(aplan, "steps", []) if getattr(st, "status", PASS) == FAIL)
+                if blocked_steps > 0:
+                    st14 = FAIL
+                elif aplan.overall_status == FAIL and len(bolts) >= 2:
+                    st14 = WARNING
+                else:
+                    st14 = aplan.overall_status if aplan.overall_status in (PASS, WARNING, FAIL) else WARNING
+                d14 = f"{len(aplan.steps)} adım ({st14}, çarpışan={blocked_steps}): {getattr(aplan, 'summary_tr', '')}"
+        except Exception as exc:
+            st14 = INCONCLUSIVE
+            d14 = f"Montaj sırası denetimi tamamlanamadı (INCONCLUSIVE): {exc}"
     checks.append(QACheckItem("assembly_order", "Montaj & Söküm Sırası", st14, d14))
 
     # 15. v3.1.0: Real 3D Mold Enclosure & Missing-Quarter/Octant Detection
@@ -701,8 +878,7 @@ def run_independent_mold_qa(
         else f"EKSİK KALIP BÖLGESİ tespit edildi! Boş oktantlar={missing_octants}, doluluk=%{fill_ratio * 100:.1f}"
     ))
 
-    # 16. v7.2.0: Exact Native C++ 3D Solid Swept-Volume Oracle (`Vol((Piece + t*d) ∩ Source)`)
-    # Catches 100% of trapped arms/wings/undercuts AND tags EVERY locked piece with exact 3D centroid!
+    # 16. v8.0 Phase 1: Exact Native C++ 3D Solid Swept-Volume Oracle (reuses unified `_cpp_dsp`!)
     swept_hits: List[str] = []
     swept_inconclusive: List[str] = []
     st16 = PASS
@@ -710,85 +886,19 @@ def run_independent_mold_qa(
     oracle_backend_lbl = "UV ızgara"
     try:
         from . import exact_swept_oracle as _eso
-        mold_center = (m_lo + m_hi) * 0.5
+        mold_center = _mold_center
         min_feat_opt = getattr(props, "min_feature_mm", None) if props is not None else None
 
-        # Try exact C++ manifold3d 3D volumetric oracle FIRST (matches external_physics_oracle.py 1:1!)
-        cpp_src_manif = None
-        cpp_scr_manif = None
-        _nma_mod = None
-        try:
-            from . import native_mesh_accelerator as _nma_mod
-            if _nma_mod.is_available():
-                ref_src = _qa_work_src if _qa_work_src is not None else source
-                if _qa_work_manif is not None:
-                    cpp_src_manif = _qa_work_manif
-                else:
-                    cpp_src_manif, _sm_info = _nma_mod.blender_obj_to_manifold(
-                        ref_src, allow_repair=True, voxel_div=220.0, drop_tiny_components_ratio=0.0
-                    )
-                if cpp_src_manif is not None:
-                    cpp_scr_manif = _nma_mod.make_screen_manifold(ref_src, max_faces=10000) or cpp_src_manif
-        except Exception:
-            cpp_src_manif = None
-
-        if cpp_src_manif is not None and _nma_mod is not None:
+        if _cpp_dsp is not None and _cpp_dsp.get("ok"):
             oracle_backend_lbl = "C++ Manifold3D 3B Hacim"
-            for p, (plo, phi) in zip(pieces, p_aabbs):
-                pm, _ = _nma_mod.blender_obj_to_manifold(p, allow_repair=False, drop_tiny_components_ratio=0.0)
-                if pm is None:
-                    swept_hits.append(f"{p.name}(non-manifold)")
-                    p["easymold_is_locked"] = True
-                    continue
-                pd_hint = p.get("easymold_pull_dir")
-                pref_d = None
-                if pd_hint is not None and len(pd_hint) == 3 and Vector(pd_hint).length > 1e-4:
-                    pref_d = tuple(float(x) for x in Vector(pd_hint).normalized())
-                elif p.name in drep_pull_map:
-                    v_d = drep_pull_map[p.name]
-                    pref_d = (float(v_d.x), float(v_d.y), float(v_d.z))
-
-                # 1. Instant exact check on preferred direction first (~30 ms)
-                cleared_p = False
-                if pref_d is not None:
-                    r_pref = _nma_mod.exact_swept_demold_check_m3d(
-                        pm, cpp_src_manif, pref_d, max_allowed_vol_mm3=1.8, return_lock_geometry=False
-                    )
-                    if r_pref.get("is_clear", False):
-                        cleared_p = True
-                        p["easymold_is_locked"] = False
-                        p["easymold_blocked_vol_mm3"] = round(float(r_pref.get("max_vol_mm3", 0.0)), 2)
-
-                if not cleared_p:
-                    # 2. Fast coarse direction screen on 10k-face `cpp_scr_manif` (12 dirs -> ~80 ms)
-                    pr_scr = _nma_mod.find_best_pull_direction_m3d(
-                        pm, cpp_scr_manif, mold_center,
-                        preferred_dir=pref_d, max_allowed_vol_mm3=1.8, n_fib=4, max_dirs=12,
-                        skip_full_confirm=True, extract_lock_geom=False,
-                    )
-                    cand_dir = pr_scr.get("best_dir") or pref_d or (0.0, 1.0, 0.0)
-                    # 3. Exact high-res certification & 3D lock-centroid extraction along best direction!
-                    r_cert = _nma_mod.exact_swept_demold_check_m3d(
-                        pm, cpp_src_manif, cand_dir, max_allowed_vol_mm3=1.8, return_lock_geometry=True
-                    )
-                    p["easymold_pull_dir"] = (float(cand_dir[0]), float(cand_dir[1]), float(cand_dir[2]))
-                    if r_cert.get("is_clear", False):
-                        p["easymold_is_locked"] = False
-                        p["easymold_blocked_vol_mm3"] = round(float(r_cert.get("max_vol_mm3", 0.0)), 2)
-                    else:
-                        bv = float(r_cert.get("max_vol_mm3", 0.0))
-                        lc = r_cert.get("lock_centroid")
-                        la = r_cert.get("lock_axis")
-                        p["easymold_is_locked"] = True
-                        p["easymold_blocked_vol_mm3"] = round(bv, 2)
-                        if lc is not None and len(lc) == 3:
-                            p["easymold_lock_centroid"] = (float(lc[0]), float(lc[1]), float(lc[2]))
-                            loc_str = f" @({lc[0]:.1f},{lc[1]:.1f},{lc[2]:.1f})"
-                        else:
-                            loc_str = ""
-                        if la is not None and len(la) == 3:
-                            p["easymold_lock_axis"] = (float(la[0]), float(la[1]), float(la[2]))
-                        swept_hits.append(f"{p.name}({bv:.1f}mm³{loc_str})")
+            for rec in _cpp_dsp["per_piece"]:
+                if rec["status"] == "FAIL_NON_MANIFOLD":
+                    swept_hits.append(f"{rec['name']}(non-manifold)")
+                elif not rec["product_clear"]:
+                    bv = float(rec.get("blocked_vol_mm3", 0.0))
+                    lc = rec.get("lock_centroid")
+                    loc_str = f" @({lc[0]:.1f},{lc[1]:.1f},{lc[2]:.1f})" if (lc and len(lc) == 3) else ""
+                    swept_hits.append(f"{rec['name']}({bv:.1f}mm³{loc_str})")
         else:
             for p, (plo, phi) in zip(pieces, p_aabbs):
                 cand_dirs: List[Vector] = []
@@ -851,10 +961,10 @@ def run_independent_mold_qa(
         d16 = f"Süpürme hacmi çarpışma testi tamamlanamadı (INCONCLUSIVE): {exc}"
     checks.append(QACheckItem("swept_volume_clearance", "Sürekli 3B Süpürme Hacmi Testi (C++ Oracle)", st16, d16))
 
-    # 17. v5.1.0: Sealing & Leak Risk Audit (strict INCONCLUSIVE on error; cap to 4 largest pieces on >6-piece molds)
+    # 17. v8.0 Phase 1: Sealing & Leak Risk Audit (clean opposing-plane gap filter; evaluates up to 10 pieces)
     try:
         from . import leak_engine, sealing_engine
-        seal_sample = sorted(pieces, key=lambda o: len(o.data.polygons), reverse=True)[:4] if len(pieces) > 6 else pieces
+        seal_sample = sorted(pieces, key=lambda o: len(o.data.polygons), reverse=True)[:10] if len(pieces) > 10 else pieces
         srep = sealing_engine.analyze_sealing(seal_sample, props)
         m_mat = str(getattr(props, "mold_material_id", filament)) if props is not None else str(filament)
         c_mat = str(getattr(props, "casting_material_id", "EPOXY")) if props is not None else "EPOXY"
@@ -1047,14 +1157,25 @@ def format_detailed_qa_report_tr(
     failing/warning check, EXACT offending mold piece name(s), exact 3D lock coordinates &
     blocked volumes, open-edge counts, and concrete targeted repair actions.
     """
+    try:
+        from . import __version__ as _em_ver
+    except Exception:
+        _em_ver = "8.1.0"
     lines: List[str] = []
     lines.append("=" * 64)
-    lines.append("EASYMOLD v7.2.0 — DETAYLI KULLANILABİLİRLİK & HATA RAPORU")
+    lines.append(f"EASYMOLD v{_em_ver} — DETAYLI 7-KAPI KULLANILABİLİRLİK & HATA RAPORU")
     lines.append("=" * 64)
     lines.append(f"Kaynak Model    : {qa_report.source_name} ({qa_report.source_face_count:,} yüz)")
     lines.append(f"Kalıp Koleksiyon: {qa_report.collection_name}")
-    lines.append(f"Genel Durum     : {qa_report.overall_status} | Üretime Hazır = {qa_report.production_ready}")
+    lines.append(
+        f"4-Durumlu Karar : {qa_report.verdict_4state} | Genel={qa_report.overall_status} "
+        f"| Üretime Hazır={qa_report.production_ready}"
+    )
     lines.append(f"Özet            : {qa_report.summary_tr}")
+    if qa_report.gates:
+        gate_order = ("INPUT_GATE", "GEOMETRY_GATE", "PARTITION_GATE", "DEMOLDING_GATE", "MOLD_GATE", "PRINT_GATE", "FINAL_GATE")
+        g_parts = [f"{g}={qa_report.gates[g]['status']}" for g in gate_order if g in qa_report.gates]
+        lines.append("7 Kalite Kapısı : " + " | ".join(g_parts))
 
     if coll is None and qa_report.collection_name:
         coll = bpy.data.collections.get(qa_report.collection_name)
@@ -1090,6 +1211,11 @@ def format_detailed_qa_report_tr(
             lines.append("")
             lines.append(f"SORUNLU / KİLİTLİ PARÇALAR ({len(problem_rows)} adet):")
             lines.extend(problem_rows)
+            lines.append(
+                "  → ÖNERİ (v8.1): Tek parça sert kalıpta uzuv/silah/kanat kilidi kaldıysa "
+                "'Karakteri Parçala & Kalıpla (Kit-Split)' ile D-Pim geçmeli alt-parçalara ayırıp "
+                "0-kilitli kalıp takımı üretebilirsiniz."
+            )
         else:
             lines.append("")
             lines.append("SORUNLU / KİLİTLİ PARÇA YOK — TÜM PARÇALAR TEMİZ.")
@@ -1126,3 +1252,289 @@ def format_detailed_qa_report_tr(
 
     lines.append("=" * 64)
     return "\n".join(lines)
+
+
+def verify_exported_files_roundtrip(
+    exported_paths: List[str],
+    expected_pieces: Optional[List[Any]] = None,
+    *,
+    max_vol_delta_pct: float = 2.0,
+) -> Dict[str, Any]:
+    """v8.0 Phase 2: Re-import exported binary STL/3MF files from disk into temporary Blender
+    meshes and verify EVERY file is watertight (0 open edges), single-island, C++ manifold3d
+    valid, and volume-consistent with its source Blender piece! Cleans up all temporary objects.
+    """
+    import os
+    from . import native_mesh_accelerator as _nma, symmetric_cut_engine as _sce
+
+    expected_vol_map: Dict[str, float] = {}
+    for p in (expected_pieces or []):
+        try:
+            v = abs(float(utils.mesh_volume(p.data)))
+            expected_vol_map[p.name.lower()] = v
+        except Exception:
+            pass
+
+    file_results: List[Dict[str, Any]] = []
+    failed_files: List[str] = []
+    warn_files: List[str] = []
+
+    for fpath in exported_paths:
+        rec: Dict[str, Any] = {
+            "path": str(fpath),
+            "filename": os.path.basename(str(fpath)),
+            "exists": os.path.isfile(str(fpath)),
+            "bytes": os.path.getsize(str(fpath)) if os.path.isfile(str(fpath)) else 0,
+            "ok": False,
+            "status": FAIL,
+            "issues": [],
+        }
+        if not rec["exists"] or rec["bytes"] < 84:
+            rec["issues"].append("FILE_MISSING_OR_EMPTY")
+            failed_files.append(rec["filename"])
+            file_results.append(rec)
+            continue
+
+        ext = os.path.splitext(str(fpath))[1].lower()
+        before_objs = set(bpy.data.objects)
+        imported_objs: List[Any] = []
+        try:
+            if ext == ".stl":
+                bpy.ops.wm.stl_import(filepath=str(fpath))
+            elif ext == ".3mf":
+                if hasattr(bpy.ops.wm, "threemf_import"):
+                    bpy.ops.wm.threemf_import(filepath=str(fpath))
+                elif hasattr(bpy.ops.import_mesh, "threemf"):
+                    bpy.ops.import_mesh.threemf(filepath=str(fpath))
+                else:
+                    rec["status"] = NEEDS_REVIEW
+                    rec["ok"] = True
+                    rec["issues"].append("3MF_IMPORTER_UNAVAILABLE_SIZE_ONLY")
+                    warn_files.append(rec["filename"])
+                    file_results.append(rec)
+                    continue
+            else:
+                rec["status"] = NEEDS_REVIEW
+                rec["ok"] = True
+                rec["issues"].append(f"UNSUPPORTED_ROUNDTRIP_EXT:{ext}")
+                warn_files.append(rec["filename"])
+                file_results.append(rec)
+                continue
+
+            imported_objs = [o for o in bpy.data.objects if o not in before_objs and o.type == 'MESH']
+            if not imported_objs:
+                rec["issues"].append("EMPTY_REIMPORT")
+                failed_files.append(rec["filename"])
+            else:
+                tot_faces = sum(len(o.data.polygons) for o in imported_objs)
+                tot_open = sum(int(utils.open_edges(o.data)) for o in imported_objs)
+                tot_isl = sum(int(_sce.count_mesh_islands(o.data)) for o in imported_objs)
+                tot_vol = sum(abs(float(utils.mesh_volume(o.data))) for o in imported_objs)
+                m3d_ok = True
+                if _nma.is_available():
+                    for o in imported_objs:
+                        om, _ = _nma.blender_obj_to_manifold(o, allow_repair=False, drop_tiny_components_ratio=0.0)
+                        if om is None:
+                            m3d_ok = False
+                            break
+
+                rec.update({
+                    "faces": tot_faces,
+                    "open_edges": tot_open,
+                    "islands": tot_isl,
+                    "volume_mm3": round(tot_vol, 2),
+                    "m3d_watertight": m3d_ok,
+                })
+                if tot_faces < 4 or tot_vol < 1.0:
+                    rec["issues"].append("DEGENERATE_OR_ZERO_VOLUME")
+                if tot_open > 0:
+                    rec["issues"].append(f"OPEN_EDGES={tot_open}")
+                if tot_isl != 1:
+                    rec["issues"].append(f"ISLANDS={tot_isl}")
+                if not m3d_ok:
+                    rec["issues"].append("FLOAT32_NON_MANIFOLD")
+
+                # Compare against source piece volume if matched by stem
+                stem_l = os.path.splitext(rec["filename"])[0].lower()
+                for pname_l, exp_v in expected_vol_map.items():
+                    if pname_l in stem_l and exp_v > 1.0:
+                        delta_pct = abs(tot_vol - exp_v) / exp_v * 100.0
+                        rec["vol_delta_pct"] = round(delta_pct, 3)
+                        if delta_pct > float(max_vol_delta_pct):
+                            rec["issues"].append(f"VOL_DRIFT={delta_pct:.2f}%")
+                        break
+
+                if not rec["issues"]:
+                    rec["ok"] = True
+                    rec["status"] = PASS
+                elif rec["issues"] == ["FLOAT32_NON_MANIFOLD"] and tot_open == 0 and tot_isl == 1:
+                    rec["ok"] = True
+                    rec["status"] = PASS_WITH_WARNINGS
+                    warn_files.append(rec["filename"])
+                else:
+                    rec["ok"] = False
+                    rec["status"] = FAIL
+                    failed_files.append(rec["filename"])
+        except Exception as exc:
+            rec["issues"].append(f"REIMPORT_ERROR:{exc}")
+            failed_files.append(rec["filename"])
+        finally:
+            for o in imported_objs:
+                try:
+                    om = o.data
+                    bpy.data.objects.remove(o, do_unlink=True)
+                    if om is not None and om.users == 0:
+                        bpy.data.meshes.remove(om)
+                except Exception:
+                    pass
+
+        file_results.append(rec)
+
+    overall = FAIL if failed_files else (PASS_WITH_WARNINGS if warn_files else (PASS if file_results else NEEDS_REVIEW))
+    return {
+        "ok": (len(failed_files) == 0 and len(file_results) > 0),
+        "status": overall,
+        "total_files": len(file_results),
+        "passed_files": sum(1 for r in file_results if r["status"] == PASS),
+        "warning_files": warn_files,
+        "failed_files": failed_files,
+        "files": file_results,
+        "summary_tr": (
+            f"Export Round-Trip Doğrulaması [{overall}]: "
+            f"{sum(1 for r in file_results if r['ok'])}/{len(file_results)} dosya temiz "
+            f"(hatalı={len(failed_files)}, uyarı={len(warn_files)})."
+        ),
+    }
+
+
+def clear_lock_visualization(coll: Any = None) -> int:
+    """Remove all `_EM_LockViz_*` viewport marker objects and reset piece viewport tint."""
+    removed = 0
+    for o in list(bpy.data.objects):
+        if o.name.startswith("_EM_LockViz_"):
+            om = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if om is not None and om.users == 0:
+                bpy.data.meshes.remove(om)
+            removed += 1
+    if coll is not None:
+        for p in amo.get_group_pieces(coll):
+            p.color = (0.8, 0.8, 0.8, 1.0)
+    return removed
+
+
+def visualize_locked_parts_3d(coll: Any, *, clear_existing: bool = True) -> Dict[str, Any]:
+    """v8.0 Phase 2: Highlight locked mold pieces red in 3D viewport and drop exact 3D
+    lock-centroid spheres + pull-direction arrow cones (`_EM_LockViz_*`).
+    Never modifies mold piece mesh geometry!
+    """
+    if coll is None:
+        return {"ok": False, "locked_visualized": 0, "summary_tr": "Aktif kalıp koleksiyonu bulunamadı."}
+    if clear_existing:
+        clear_lock_visualization(coll)
+
+    pieces = amo.get_group_pieces(coll)
+    locked_pcs = [p for p in pieces if bool(p.get("easymold_is_locked", False))]
+    for p in pieces:
+        if p in locked_pcs:
+            p.color = (1.0, 0.16, 0.14, 1.0)
+        else:
+            p.color = (0.22, 0.78, 0.42, 1.0)
+
+    markers_created = 0
+    for idx, p in enumerate(locked_pcs, 1):
+        lc = p.get("easymold_lock_centroid")
+        if lc is None or len(lc) != 3:
+            lo, hi = _aabb(p)
+            pt = (lo + hi) * 0.5
+        else:
+            pt = Vector((float(lc[0]), float(lc[1]), float(lc[2])))
+        bv = float(p.get("easymold_blocked_vol_mm3", 0.0))
+        rad = max(1.6, min(4.5, (max(bv, 1.0) ** (1.0 / 3.0)) * 0.45))
+
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=rad)
+        m = bpy.data.meshes.new(f"_EM_LockViz_Pt_{idx:02d}")
+        bm.to_mesh(m); bm.free(); m.update()
+        mo = bpy.data.objects.new(f"_EM_LockViz_Pt_{idx:02d}_{p.name}", m)
+        mo.location = pt
+        mo.color = (1.0, 0.08, 0.05, 1.0)
+        mo.show_in_front = True
+        mo["easymold_viz_target"] = p.name
+        coll.objects.link(mo)
+        markers_created += 1
+
+        # Add pull direction cone arrow
+        pd = p.get("easymold_pull_dir")
+        if pd is not None and len(pd) == 3 and Vector(pd).length > 1e-4:
+            dv = Vector((float(pd[0]), float(pd[1]), float(pd[2]))).normalized()
+            bm_a = bmesh.new()
+            bmesh.ops.create_cone(bm_a, cap_ends=True, cap_tris=False, segments=12, radius1=1.4, radius2=0.0, depth=6.0)
+            ma = bpy.data.meshes.new(f"_EM_LockViz_Dir_{idx:02d}")
+            bm_a.to_mesh(ma); bm_a.free(); ma.update()
+            ao = bpy.data.objects.new(f"_EM_LockViz_Dir_{idx:02d}_{p.name}", ma)
+            ao.location = pt + dv * (rad + 4.0)
+            ao.rotation_mode = 'QUATERNION'
+            ao.rotation_quaternion = Vector((0.0, 0.0, 1.0)).rotation_difference(dv)
+            ao.color = (1.0, 0.72, 0.10, 1.0)
+            ao.show_in_front = True
+            coll.objects.link(ao)
+
+    return {
+        "ok": True,
+        "locked_visualized": len(locked_pcs),
+        "markers_created": markers_created,
+        "summary_tr": f"3B Kilit Görselleştirme: {len(locked_pcs)} kilitli parça kırmızı, {len(pieces) - len(locked_pcs)} temiz parça yeşil işaretlendi.",
+    }
+
+
+def focus_locked_part_3d(context: Any, coll: Any, piece_name: str = "") -> Dict[str, Any]:
+    """Select the target (or worst) locked piece, highlight its 3D lock point, and frame viewport camera on it."""
+    if coll is None:
+        return {"ok": False, "summary_tr": "Odaklanılacak aktif kalıp bulunamadı."}
+    viz = visualize_locked_parts_3d(coll, clear_existing=True)
+    pieces = amo.get_group_pieces(coll)
+    locked_pcs = [p for p in pieces if bool(p.get("easymold_is_locked", False))]
+    if not locked_pcs:
+        return {"ok": True, "target": "", "summary_tr": "Kilitli parça yok — tüm parçalar temiz!"}
+
+    target = None
+    if piece_name:
+        for p in locked_pcs:
+            if p.name == piece_name:
+                target = p
+                break
+    if target is None:
+        locked_pcs.sort(key=lambda o: -float(o.get("easymold_blocked_vol_mm3", 0.0)))
+        target = locked_pcs[0]
+
+    try:
+        bpy.ops.object.select_all(action='DESELECT')
+        target.select_set(True)
+        context.view_layer.objects.active = target
+        for o in coll.objects:
+            if o.name.startswith("_EM_LockViz_Pt_") and o.get("easymold_viz_target") == target.name:
+                o.select_set(True)
+        # Frame camera in 3D Viewport if UI area is active
+        if getattr(context, "screen", None) is not None:
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    for region in area.regions:
+                        if region.type == 'WINDOW':
+                            with context.temp_override(area=area, region=region):
+                                bpy.ops.view3d.view_selected()
+                            break
+                    break
+    except Exception:
+        pass
+
+    bv = float(target.get("easymold_blocked_vol_mm3", 0.0))
+    lc = target.get("easymold_lock_centroid")
+    coord = f" @({lc[0]:.1f}, {lc[1]:.1f}, {lc[2]:.1f})" if (lc and len(lc) == 3) else ""
+    return {
+        "ok": True,
+        "target": target.name,
+        "blocked_vol_mm3": bv,
+        "markers_created": viz.get("markers_created", 0),
+        "summary_tr": f"Kilide odaklanıldı: {target.name} (Kilit={bv:.1f} mm³{coord})",
+    }

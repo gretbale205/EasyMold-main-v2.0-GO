@@ -344,6 +344,9 @@ def true_seam_plane_coord(
     """
     b_lo = min(band_lo, band_hi) - 0.5
     b_hi = max(band_lo, band_hi) + 0.5
+    # Fast path for exact flush planar seams (e.g. C++ XYZ grid cells where hi_first == lo_second!)
+    if abs(float(band_hi) - float(band_lo)) <= 0.08:
+        return fallback
     coords: List[float] = []
     for obj, sign in ((first_obj, 1.0), (second_obj, -1.0)):
         mesh = getattr(obj, "data", None)
@@ -383,11 +386,13 @@ def apply_sealing_and_outer_marks(
     *,
     source: Any = None,
     context: Any = None,
+    props: Any = None,
 ) -> Dict[str, Any]:
     """Stage 21: Bake real sealing grooves/lips (EM_Seal_*) and print-friendly exterior
     assembly alignment lines & piece codes (EM_Mark_*) into mold pieces."""
     ctx = context if context is not None else bpy.context
-    props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
+    if props is None:
+        props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
     if coll is None or props is None:
         return {"ok": False, "seals_added": 0, "marks_added": 0}
 
@@ -430,7 +435,11 @@ def apply_sealing_and_outer_marks(
                     u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
                     gap_ab = lo_b[ax_i] - hi_a[ax_i]
                     gap_ba = lo_a[ax_i] - hi_b[ax_i]
-                    if not ((-4.5 <= gap_ab <= 1.5) or (-4.5 <= gap_ba <= 1.5)):
+                    # Allow up to 9-14mm AABB overlap from protruding male pins / slight curved seams
+                    # as long as piece centers are clearly separated along ax_i!
+                    max_neg_ov = -max(9.0, min(14.0, min(hi_a[ax_i] - lo_a[ax_i], hi_b[ax_i] - lo_b[ax_i]) * 0.45))
+                    ctr_sep = abs(0.5 * (lo_b[ax_i] + hi_b[ax_i]) - 0.5 * (lo_a[ax_i] + hi_a[ax_i]))
+                    if ctr_sep < 3.0 or not ((max_neg_ov <= gap_ab <= 1.5) or (max_neg_ov <= gap_ba <= 1.5)):
                         continue
                     u0, u1 = max(lo_a[u_i], lo_b[u_i]), min(hi_a[u_i], hi_b[u_i])
                     v0, v1 = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
@@ -441,21 +450,36 @@ def apply_sealing_and_outer_marks(
                     c_lo_second = lo_b[ax_i] if first_p == pa else lo_a[ax_i]
                     fb_c = (c_hi_first + c_lo_second) * 0.5
                     seam_c = true_seam_plane_coord(first_p, second_p, ax_i, c_lo_second, c_hi_first, fb_c)
-                    # Place a crisp 45-deg V-groove sealing channel inset 2.4 mm from outer seam edge (safe from bolts!)
-                    inset_s = 2.4
-                    p_s = Vector((0.0, 0.0, 0.0)); p_e = Vector((0.0, 0.0, 0.0))
-                    p_s[ax_i] = p_e[ax_i] = seam_c
-                    # Run along the longer edge near the outer perimeter of the seam
-                    if (u1 - u0) >= (v1 - v0):
-                        p_s[u_i] = u0 + inset_s + 2.0; p_e[u_i] = u1 - inset_s - 2.0
-                        p_s[v_i] = p_e[v_i] = v0 + inset_s
-                    else:
-                        p_s[v_i] = v0 + inset_s + 2.0; p_e[v_i] = v1 - inset_s - 2.0
-                        p_s[u_i] = p_e[u_i] = u0 + inset_s
-                    if (p_e - p_s).length < 6.0:
+                    # Try all 4 perimeter edges (with corner-bolt clearance trims) so corner bolts/pins never silently kill user sealing!
+                    u_span_s = u1 - u0
+                    v_span_s = v1 - v0
+                    cand_segs: List[Tuple[Vector, Vector]] = []
+                    for inset_s in (2.4, 3.6):
+                        for end_trim in (4.4, 9.5, 14.0):
+                            if u_span_s > end_trim * 2.0 + 6.0 and v_span_s > inset_s * 2.0 + 2.0:
+                                for v_edge in (v0 + inset_s, v1 - inset_s):
+                                    a_pt = Vector((0.0, 0.0, 0.0)); b_pt = Vector((0.0, 0.0, 0.0))
+                                    a_pt[ax_i] = b_pt[ax_i] = seam_c
+                                    a_pt[u_i] = u0 + end_trim; b_pt[u_i] = u1 - end_trim
+                                    a_pt[v_i] = b_pt[v_i] = v_edge
+                                    cand_segs.append((a_pt, b_pt))
+                            if v_span_s > end_trim * 2.0 + 6.0 and u_span_s > inset_s * 2.0 + 2.0:
+                                for u_edge in (u0 + inset_s, u1 - inset_s):
+                                    a_pt = Vector((0.0, 0.0, 0.0)); b_pt = Vector((0.0, 0.0, 0.0))
+                                    a_pt[ax_i] = b_pt[ax_i] = seam_c
+                                    a_pt[v_i] = v0 + end_trim; b_pt[v_i] = v1 - end_trim
+                                    a_pt[u_i] = b_pt[u_i] = u_edge
+                                    cand_segs.append((a_pt, b_pt))
+                    chosen_seg = None
+                    for a_pt, b_pt in cand_segs:
+                        if (b_pt - a_pt).length < 6.0:
+                            continue
+                        if is_bolt_segment_clear(a_pt, b_pt, existing_bolts, existing_pins, [], min_bolt_sep=2.4, min_pin_sep=2.4):
+                            chosen_seg = (a_pt, b_pt)
+                            break
+                    if chosen_seg is None:
                         continue
-                    if not is_bolt_segment_clear(p_s, p_e, existing_bolts, existing_pins, [], min_bolt_sep=2.6, min_pin_sep=2.8):
-                        continue
+                    p_s, p_e = chosen_seg
                     s_obj = _create_v_groove_cutter(
                         f"EM_Seal_{seal_seq:03d}", p_s, p_e, -axis_vecs[ax_i],
                         width=seal_w, depth=seal_d, coll=coll,
@@ -491,7 +515,9 @@ def apply_sealing_and_outer_marks(
                         u_i, v_i = [k for k in (0, 1, 2) if k != ax_i]
                         gap_ab = lo_b[ax_i] - hi_a[ax_i]
                         gap_ba = lo_a[ax_i] - hi_b[ax_i]
-                        if not ((-4.5 <= gap_ab <= 1.5) or (-4.5 <= gap_ba <= 1.5)):
+                        max_neg_m = -max(9.0, min(14.0, min(hi_a[ax_i] - lo_a[ax_i], hi_b[ax_i] - lo_b[ax_i]) * 0.45))
+                        ctr_sep_m = abs(0.5 * (lo_b[ax_i] + hi_b[ax_i]) - 0.5 * (lo_a[ax_i] + hi_a[ax_i]))
+                        if ctr_sep_m < 3.0 or not ((max_neg_m <= gap_ab <= 1.5) or (max_neg_m <= gap_ba <= 1.5)):
                             continue
                         u0, u1 = max(lo_a[u_i], lo_b[u_i]), min(hi_a[u_i], hi_b[u_i])
                         v0, v1 = max(lo_a[v_i], lo_b[v_i]), min(hi_a[v_i], hi_b[v_i])
@@ -541,7 +567,7 @@ def apply_sealing_and_outer_marks(
 
         if mark_style in ("NUMBER", "LETTER_NUM", "BOTH"):
             # Engrave unique piece code (e.g. '1', '2' or 'A1', 'A2', 'B1') on each piece's cleanest outer face!
-            letters = "ABCDEFGH"
+            letters = "ABCDEFGHJKLMNPQRSTUVWXYZ"
             for idx_p, (p, plo, phi) in enumerate(aabbs, 1):
                 if mark_style == "NUMBER":
                     code = str(idx_p)
@@ -610,11 +636,13 @@ def apply_hex_nut_pockets(
     coll: Any,
     *,
     context: Any = None,
+    props: Any = None,
 ) -> Dict[str, Any]:
     """Roadmap Stage 4 (v2.4.0): Cut 6-sided hex nut/bolt-head counterbore pockets (`EM_Nut_*`)
     at the outer exterior exit faces of through-bolts so M4/M5 nuts sit flush without spinning."""
     ctx = context if context is not None else bpy.context
-    props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
+    if props is None:
+        props = getattr(getattr(ctx, "scene", None), "easymold_props", None)
     if coll is None or (props is not None and not bool(getattr(props, "use_nut_pockets", True))):
         return {"ok": True, "pockets_added": 0}
 

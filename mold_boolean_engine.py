@@ -127,23 +127,26 @@ def safe_boolean(
     operation: str = 'DIFFERENCE',
     *,
     prefer_manifold: bool = True,
+    require_single_island: bool = False,
 ) -> BooleanResult:
-    """Run hybrid `MANIFOLD -> EXACT` boolean on `target_obj` with `cutter_obj`.
+    """Run hybrid C++ `manifold3d -> Blender MANIFOLD -> EXACT` boolean on `target_obj` with `cutter_obj`.
 
     Never mutates `cutter_obj`. Preserves `target_obj` mesh on failure.
+    When `prefer_manifold=True` and native C++ `manifold3d` is available, calls C++ directly
+    (skipping slow Python BMesh `is_mesh_manifold` scans — C++ validates manifoldness & single-island
+    natively in milliseconds!).
     """
     if target_obj is None or cutter_obj is None:
         return BooleanResult(ok=False, solver_used="NONE", reason="Null target or cutter object")
 
-    solvers = _available_boolean_solvers()
-    both_manifold = prefer_manifold and ("MANIFOLD" in solvers) and is_mesh_manifold(target_obj) and is_mesh_manifold(cutter_obj)
-
-    if both_manifold:
-        # v7.2.0: Try native in-process C++ manifold3d first (10-50x faster, zero TBB crashes, 0 open edges!)
+    if prefer_manifold:
+        # v8.0.3: Direct in-process C++ manifold3d first (skips Python BMesh is_mesh_manifold!)
         try:
             from . import native_mesh_accelerator as _nma
             if _nma.is_available():
-                ok_cpp, _msg_cpp = _nma.boolean_blender_obj_m3d(target_obj, cutter_obj, operation)
+                ok_cpp, msg_cpp = _nma.boolean_blender_obj_m3d(
+                    target_obj, cutter_obj, operation, require_single_island=bool(require_single_island)
+                )
                 if ok_cpp and target_obj.data is not None and len(target_obj.data.polygons) >= 4:
                     return BooleanResult(
                         ok=True,
@@ -152,8 +155,21 @@ def safe_boolean(
                         faces_after=len(target_obj.data.polygons),
                         reason="cpp_manifold3d",
                     )
+                # If C++ proved multi-island split under require_single_island=True, reject fast!
+                if require_single_island and str(msg_cpp).startswith("m3d_multi_island"):
+                    return BooleanResult(
+                        ok=False,
+                        solver_used="MANIFOLD",
+                        fallback_triggered=False,
+                        reason=str(msg_cpp),
+                    )
         except Exception:
             pass
+
+    solvers = _available_boolean_solvers()
+    both_manifold = prefer_manifold and ("MANIFOLD" in solvers) and is_mesh_manifold(target_obj) and is_mesh_manifold(cutter_obj)
+
+    if both_manifold:
         ok, n_f = _apply_boolean_with_solver(target_obj, cutter_obj, operation, "MANIFOLD")
         if ok:
             return BooleanResult(ok=True, solver_used="MANIFOLD", fallback_triggered=False, faces_after=n_f)

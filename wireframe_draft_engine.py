@@ -143,12 +143,30 @@ def create_mold_draft_wireframe(source: Any, context: Any = None) -> Dict[str, A
             z_pos = m_lo.z + size.z * (float(k) / float(nz))
             _add_draft_plane(f"{DRAFT_PREFIX}GridZ_{k:02d}", Vector((mid.x, mid.y, z_pos)), Vector((0, 0, 1)), "Z")
     elif wpc == "9":
+        hb = max(5.0, float(getattr(props, "tier_bottom_height_pct", 33.3))) if props else 33.3
+        hm = max(5.0, float(getattr(props, "tier_middle_height_pct", 33.4))) if props else 33.4
+        ht = max(5.0, float(getattr(props, "tier_top_height_pct", 33.3))) if props else 33.3
+        hs = max(hb + hm + ht, 1e-6)
         for i in (1, 2):
             x_pos = m_lo.x + size.x * (float(i) / 3.0)
             _add_draft_plane(f"{DRAFT_PREFIX}GridX_{i:02d}", Vector((x_pos, mid.y, mid.z)), Vector((1, 0, 0)), "X")
-        for k in (1, 2):
-            z_pos = m_lo.z + size.z * (float(k) / 3.0)
-            _add_draft_plane(f"{DRAFT_PREFIX}GridZ_{k:02d}", Vector((mid.x, mid.y, z_pos)), Vector((0, 0, 1)), "Z")
+        for idx_z, zf in enumerate((hb / hs, (hb + hm) / hs), 1):
+            z_pos = m_lo.z + size.z * zf
+            _add_draft_plane(f"{DRAFT_PREFIX}GridZ_{idx_z:02d}", Vector((mid.x, mid.y, z_pos)), Vector((0, 0, 1)), "Z")
+    elif wpc == "8":
+        _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_X", mid, Vector((1, 0, 0)), "X")
+        _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_Y", mid, Vector((0, 1, 0)), "Y")
+        _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_Z", mid, Vector((0, 0, 1)), "Z")
+    elif wpc == "6":
+        _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_{ax}", mid, ax_vec, ax)
+        other_i = [k for k in (0, 1, 2) if k != {'X': 0, 'Y': 1, 'Z': 2}[ax]]
+        long_o = other_i[0] if size[other_i[0]] >= size[other_i[1]] else other_i[1]
+        o_tag = ('X', 'Y', 'Z')[long_o]
+        o_vec = {'X': Vector((1, 0, 0)), 'Y': Vector((0, 1, 0)), 'Z': Vector((0, 0, 1))}[o_tag]
+        for idx_o, f in enumerate((1.0 / 3.0, 2.0 / 3.0), 1):
+            pt = mid.copy()
+            pt[long_o] = m_lo[long_o] + size[long_o] * f
+            _add_draft_plane(f"{DRAFT_PREFIX}Grid{o_tag}_{idx_o:02d}", pt, o_vec, o_tag)
     elif wpc == "4":
         _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_X", mid, Vector((1, 0, 0)), "X")
         _add_draft_plane(f"{DRAFT_PREFIX}CutPlane_Y", mid, Vector((0, 1, 0)), "Y")
@@ -228,8 +246,15 @@ def create_mold_draft_wireframe(source: Any, context: Any = None) -> Dict[str, A
     }
 
 
-def add_live_draft_cut(axis: str = "X", source: Any = None, context: Any = None) -> Dict[str, Any]:
-    """Add an instant live X/Y/Z cut plane to the active Draft (or apply immediately to an existing mold!)."""
+def add_live_draft_cut(
+    axis: str = "X",
+    source: Any = None,
+    context: Any = None,
+    *,
+    angle_deg: float = 0.0,
+    at_cursor: bool = False,
+) -> Dict[str, Any]:
+    """Add an instant live X/Y/Z (or angled) cut plane to the active Draft or SELECTED mold collection!"""
     ctx = context if context is not None else bpy.context
     src = amo.resolve_real_source(ctx, source)
     ax = axis.upper() if axis.upper() in ("X", "Y", "Z") else "X"
@@ -299,7 +324,8 @@ def add_live_draft_cut(axis: str = "X", source: Any = None, context: Any = None)
                     break
 
     res = symmetric_cut_engine.add_cut_tool(
-        src, axis=ax, angle_deg=0.0, symmetric=False, offset_mm=tuple(offset_mm), context=ctx
+        src, axis=ax, angle_deg=float(angle_deg), symmetric=False,
+        offset_mm=tuple(offset_mm), at_cursor=bool(at_cursor), context=ctx,
     )
     tool_obj = bpy.data.objects.get(res.get("tool_name", ""))
     if tool_obj is not None and getattr(ctx, "view_layer", None) is not None:
@@ -310,14 +336,17 @@ def add_live_draft_cut(axis: str = "X", source: Any = None, context: Any = None)
             ctx.view_layer.objects.active = tool_obj
         except Exception:
             pass
+    ang_tag = f" ({float(angle_deg):.0f}°)" if abs(float(angle_deg)) > 0.1 else ""
+    tgt_tag = f" -> {res.get('target_collection')}" if res.get("target_collection") else ""
     return {
         "ok": True,
         "mode": "MOLD_EDITABLE_PLANE",
         "axis": ax,
         "object": res.get("tool_name", ""),
+        "target_collection": res.get("target_collection", ""),
         "summary_tr": (
-            f"Düzenlenebilir {ax} kesim düzlemi eklendi ({res.get('tool_name', '')}). "
-            "Konumu ayarlayıp 'Kesimleri Uygula' butonuna basın."
+            f"Düzenlenebilir {ax}{ang_tag} kesim düzlemi eklendi{tgt_tag} ({res.get('tool_name', '')}). "
+            "G/R ile ayarlayıp 'Kalıba Uygula' veya 'Seçiliyi Kes' butonuna basın."
         ),
     }
 

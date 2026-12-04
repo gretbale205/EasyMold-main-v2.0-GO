@@ -31,11 +31,12 @@ import bpy
 
 from . import auto_mold_orchestrator as amo
 from . import memory_manager as mm
+from . import nonplanar_mold_engine as nme
 from . import regional_freeform_mold_engine as rfme
 
 _LOG = logging.getLogger("easymold.adaptive_region_selector")
 
-ENGINE_VERSION = "7.2.0"
+ENGINE_VERSION = "8.0.0"
 DEFAULT_MAX_CANDIDATES = 3
 DEFAULT_SOFT_RSS_MB = 1600.0
 DEFAULT_HARD_RSS_MB = 3000.0
@@ -117,14 +118,33 @@ def _diverse_strategy_set(
     max_candidates: int,
     *,
     parting_plan: Optional[Dict[str, Any]] = None,
+    include_v8_nonplanar: bool = True,
 ) -> List[Any]:
-    """v7.1.0: Build genuinely diverse strategy families driven by `geometric_parting_planner`
-    (optimal 3D axis + region graph local finite cuts, 14° oblique + neck valleys, compact
-    topological seam, and orthogonal alternative axis) instead of 3 near-identical Y-presets!
+    """v8.0.0: Build genuinely diverse strategy families combining:
+    (1) v8.0 Surface-First Visibility Graph-Cut + Non-Planar Swept C++ Mold Engine
+    (2) v7.1 `geometric_parting_planner` planar anatomy + oblique families
+    so planar and non-planar molds compete fairly on identical 7-Gate QA!
     """
     selected: List[Any] = []
+    if include_v8_nonplanar:
+        try:
+            from . import native_mesh_accelerator as _nma
+            if _nma.is_available():
+                selected.append(rfme.RegionalStrategy(
+                    strategy_id="V8_NONPLANAR_GRAPHCUT",
+                    title_tr="v8.0 Yüzey-Tabanlı Non-Planar Graph-Cut Kalıp",
+                    wall_mm=10.0,
+                    primary_split_axis="FREE3D",
+                    max_pieces=48,
+                    max_recursive_rounds=4,
+                    use_parting_planner=False,
+                ))
+        except Exception:
+            pass
     if isinstance(parting_plan, dict) and parting_plan.get("ok"):
         for fam in parting_plan.get("plan_families", []):
+            if len(selected) >= max_candidates:
+                break
             fid = str(fam.get("family_id", ""))
             pc = fam.get("primary_cut") or {}
             pn = pc.get("normal")
@@ -140,8 +160,6 @@ def _diverse_strategy_set(
                 planner_family_id=fid,
                 primary_normal_override=tuple(float(x) for x in pn) if pn and len(pn) == 3 else None,
             ))
-            if len(selected) >= max_candidates:
-                break
 
     if len(selected) < max_candidates:
         all_strategies = list(rfme.get_10_diverse_strategies() or [])
@@ -163,7 +181,7 @@ def _bounded_strategy(strategy: Any, max_pieces: int, max_rounds: int) -> Any:
     """Clone a strategy and apply safe, explicit search caps without mutating presets."""
     candidate = copy.copy(strategy)
     if hasattr(candidate, "max_pieces"):
-        candidate.max_pieces = max(4, min(int(candidate.max_pieces), int(max_pieces)))
+        candidate.max_pieces = max(2, min(int(candidate.max_pieces), int(max_pieces)))
     if hasattr(candidate, "max_recursive_rounds"):
         candidate.max_recursive_rounds = max(1, min(int(candidate.max_recursive_rounds), int(max_rounds)))
     return candidate
@@ -176,7 +194,7 @@ def generate_best_regional_candidate(
     context: Any = None,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_pieces: int = 48,
-    max_recursive_rounds: int = 6,
+    max_recursive_rounds: int = 10,
     max_seconds: float = 900.0,
     max_iterations: int = 12,
     soft_rss_mb: float = DEFAULT_SOFT_RSS_MB,
@@ -201,12 +219,18 @@ def generate_best_regional_candidate(
     ctx = context if context is not None else bpy.context
     count = max(1, min(int(max_candidates), 5))
 
-    # v7.2.0: Honor user's `props.max_mold_parts` & `props.margin` and pre-prepare watertight
-    # working mesh + C++ Manifold ONCE across all candidates (2-3x faster, saves ~500 MB RAM!)
+    # v8.2.1: Honor EVERY user setting strictly (`wizard_part_count`, `draft_parts_xyz`, `max_mold_parts`, `margin`)
+    # and pre-prepare watertight working mesh + C++ Manifold ONCE across all candidates (2-3x faster, saves ~500 MB RAM!)
     if props is None and hasattr(ctx, "scene"):
         props = getattr(ctx.scene, "easymold_props", None)
     cfg_user = rfme.extract_user_mold_settings(props)
-    eff_max_pieces = max(2, int(cfg_user["max_mold_parts"])) if props is not None else int(max_pieces)
+    wpc_user = str(cfg_user["wizard_part_count"]).upper()
+    explicit_user_mode = bool(cfg_user.get("explicit_part_mode", False))
+    explicit_user_target = int(cfg_user.get("explicit_target_parts", 0))
+    if explicit_user_mode and explicit_user_target >= 1:
+        eff_max_pieces = max(2, explicit_user_target)
+    else:
+        eff_max_pieces = max(2, int(cfg_user["max_mold_parts"])) if props is not None else int(max_pieces)
 
     shared_bundle: Optional[Dict[str, Any]] = None
     owns_shared_work = False
@@ -228,9 +252,9 @@ def generate_best_regional_candidate(
     except Exception:
         shared_bundle = None
 
-    # Compute Geometric Parting Plan ONCE from topology + region graph + cross-section necks!
+    # Compute Geometric Parting Plan ONCE (skip heavy planner when user explicitly chose CUSTOM_XYZ or 9 grid!)
     plan = parting_plan
-    if plan is None:
+    if plan is None and wpc_user not in ("CUSTOM_XYZ", "9"):
         try:
             from . import geometric_parting_planner as gpp
             plan = gpp.build_geometric_parting_plan(source, decomposition=decomposition, context=ctx)
@@ -238,7 +262,33 @@ def generate_best_regional_candidate(
             plan = None
     decomp_used = decomposition or (plan.get("decomposition") if isinstance(plan, dict) else None)
 
-    strategies = _diverse_strategy_set(count, parting_plan=plan)
+    if wpc_user == "CUSTOM_XYZ":
+        gx, gy, gz = cfg_user["draft_parts_xyz"]
+        strategies = [
+            rfme.RegionalStrategy(
+                strategy_id=f"EXACT_XYZ_GRID_{gx}x{gy}x{gz}",
+                title_tr=f"Özel {gx}×{gy}×{gz} Izgara Kalıp ({gx * gy * gz} parça)",
+                wall_mm=float(cfg_user["margin_mm"]),
+                primary_split_axis="Y",
+                max_pieces=max(2, gx * gy * gz),
+                max_recursive_rounds=1,
+                use_parting_planner=False,
+            )
+        ]
+    elif wpc_user == "9":
+        strategies = [
+            rfme.RegionalStrategy(
+                strategy_id="TIERED_9_3x3",
+                title_tr="9 Parçalı (3×3 Alt/Orta/Üst) Katmanlı Kalıp",
+                wall_mm=float(cfg_user["margin_mm"]),
+                primary_split_axis="Y",
+                max_pieces=9,
+                max_recursive_rounds=1,
+                use_parting_planner=False,
+            )
+        ]
+    else:
+        strategies = _diverse_strategy_set(count, parting_plan=plan)
     if not strategies:
         if owns_shared_work and shared_bundle and shared_bundle.get("work_src") is not None:
             rfme._safe_remove_obj(shared_bundle["work_src"])
@@ -292,17 +342,27 @@ def generate_best_regional_candidate(
                 sid = str(getattr(strategy, "strategy_id", f"candidate_{index}"))
                 collection_name = f"EM_v7_{sid}_{uuid.uuid4().hex[:8]}"
 
-                with mm.MemoryScope(f"v72_candidate_{index}", clear_on_exit=False):
-                    result = rfme.build_verified_regional_mold(
-                        source,
-                        strategy,
-                        props,
-                        collection_name=collection_name,
-                        context=ctx,
-                        parting_plan=plan,
-                        decomposition=decomp_used,
-                        work_source_bundle=shared_bundle,
-                    )
+                with mm.MemoryScope(f"v80_candidate_{index}", clear_on_exit=False):
+                    if sid == "V8_NONPLANAR_GRAPHCUT":
+                        result = nme.build_nonplanar_graphcut_mold(
+                            source,
+                            props,
+                            collection_name=collection_name,
+                            context=ctx,
+                            work_source_bundle=shared_bundle,
+                            max_unlock_rounds=min(max(int(max_recursive_rounds), 8), 14),
+                        )
+                    else:
+                        result = rfme.build_verified_regional_mold(
+                            source,
+                            strategy,
+                            props,
+                            collection_name=collection_name,
+                            context=ctx,
+                            parting_plan=plan,
+                            decomposition=decomp_used,
+                            work_source_bundle=shared_bundle,
+                        )
 
                 if not isinstance(result, dict):
                     result = {"ok": False, "production_ready": False, "error": "Regional engine invalid result"}
@@ -396,7 +456,8 @@ def generate_best_regional_candidate(
         if getattr(ctx, "scene", None) is not None:
             ctx.scene[amo.ACTIVE_GROUP_UUID_PROP] = gid
 
-    # Build top-2 direct multi-part alternatives + targeted auto-fix recommendation when any piece still locks!
+    # Build Staged Multi-Objective Pareto Frontier & explicit `rejected_candidates` audit trail!
+    # Strict Hard-Constraint Non-Override: production_ready candidates ALWAYS outrank FAIL/INCONCLUSIVE!
     ranked_summaries = sorted(
         summaries,
         key=lambda s: (
@@ -404,9 +465,82 @@ def generate_best_regional_candidate(
             0 if int(s.get("piece_count", 0) or 0) >= 2 else 1,
             int(s.get("locked_piece_count", 99) or 0),
             int(s.get("qa_fail_count", 99)),
+            round(float(s.get("total_blocked_vol_mm3", 0.0) or 0.0), 2),
             int(s.get("piece_count", 999) or 999),
+            round(float(s.get("elapsed_s", 1e9) or 1e9), 2),
         ),
     )
+    winner_sid = str((best_result or {}).get("strategy_id", ""))
+    pareto_frontier: List[Dict[str, Any]] = []
+    rejected_candidates: List[Dict[str, Any]] = []
+
+    for s in ranked_summaries:
+        # Check Pareto non-dominance among candidates on (qa_fail_count, locked_piece_count, blocked_vol, piece_count)
+        dominated = False
+        for o in ranked_summaries:
+            if o is s:
+                continue
+            o_ready = 1 if o.get("production_ready") else 0
+            s_ready = 1 if s.get("production_ready") else 0
+            if o_ready > s_ready:
+                dominated = True
+                break
+            if o_ready == s_ready:
+                if (
+                    int(o.get("qa_fail_count", 99)) <= int(s.get("qa_fail_count", 99))
+                    and int(o.get("locked_piece_count", 99)) <= int(s.get("locked_piece_count", 99))
+                    and float(o.get("total_blocked_vol_mm3", 1e9)) <= float(s.get("total_blocked_vol_mm3", 1e9))
+                    and int(o.get("piece_count", 999)) <= int(s.get("piece_count", 999))
+                    and (
+                        int(o.get("qa_fail_count", 99)) < int(s.get("qa_fail_count", 99))
+                        or int(o.get("locked_piece_count", 99)) < int(s.get("locked_piece_count", 99))
+                        or float(o.get("total_blocked_vol_mm3", 1e9)) < float(s.get("total_blocked_vol_mm3", 1e9))
+                        or int(o.get("piece_count", 999)) < int(s.get("piece_count", 999))
+                    )
+                ):
+                    dominated = True
+                    break
+        if not dominated:
+            pareto_frontier.append(s)
+
+        if str(s.get("strategy_id", "")) != winner_sid or not ready:
+            if not s.get("ok"):
+                r_code = "ENGINE_ERROR"
+                r_tr = f"Motor hatası: {s.get('error') or 'Bilinmeyen hata'}"
+            elif not s.get("production_ready"):
+                r_code = "HARD_QA_CONSTRAINT_FAILED"
+                r_tr = (
+                    f"Sert QA kapısından geçemedi (kilitli={s.get('locked_piece_count', 0)}, "
+                    f"kilit_hacmi={s.get('total_blocked_vol_mm3', 0.0):.1f} mm³, fail={s.get('qa_fail_count', 0)})."
+                )
+            elif dominated:
+                r_code = "PARETO_DOMINATED"
+                r_tr = f"Pareto baskılanmış aday ({winner_sid} daha az parça/kilit/süre ile kazandı)."
+            else:
+                r_code = "SECONDARY_PARETO_ALTERNATIVE"
+                r_tr = f"Pareto sınırında ikincil alternatif ({winner_sid} toplam sıralamada önde)."
+            rejected_candidates.append({
+                "strategy_id": s.get("strategy_id", ""),
+                "title_tr": s.get("title_tr", ""),
+                "rejection_code": r_code,
+                "reason_tr": r_tr,
+                "production_ready": bool(s.get("production_ready", False)),
+                "piece_count": int(s.get("piece_count", 0) or 0),
+                "locked_piece_count": int(s.get("locked_piece_count", 0) or 0),
+                "total_blocked_vol_mm3": float(s.get("total_blocked_vol_mm3", 0.0) or 0.0),
+                "qa_fail_count": int(s.get("qa_fail_count", 0) or 0),
+                "elapsed_s": float(s.get("elapsed_s", 0.0) or 0.0),
+            })
+
+    if best_collection is not None:
+        try:
+            import json as _json_ars
+            best_collection["easymold_rejected_candidates_json"] = _json_ars.dumps(
+                rejected_candidates, ensure_ascii=False
+            )[:16000]
+        except Exception:
+            pass
+
     alternatives: List[Dict[str, Any]] = list(ranked_summaries[:2])
     if not ready:
         locked_names = list((best_result or {}).get("locked_piece_names") or [])
@@ -421,6 +555,25 @@ def generate_best_regional_candidate(
                 "(veya Maks Parça limitini artırıp tekrar çalıştırın)."
             ),
         })
+        unreach_pct = float((best_result or {}).get("unreachable_void_pct", 0.0) or 0.0)
+        if unreach_pct >= 1.0:
+            alternatives.append({
+                "strategy_id": "HYBRID_LOCAL_SILICONE_INSERT",
+                "title_tr": f"Öneri: Kırmızı Ceplere Lokal Silikon İnsert (%{unreach_pct:.1f} çıkarılamaz cep)",
+                "ok": True,
+                "production_ready": False,
+                "recommended_operator": "object.easymold_add_local_silicone_inserts",
+                "reason_tr": "Sert kalıbı koruyarak yalnızca 58 yönden çıkarılamayan kırmızı cepler için lokal esnek silikon insert ekleyin.",
+            })
+        if unreach_pct >= 10.0:
+            alternatives.append({
+                "strategy_id": "SILICONE_MOTHER_MOLD",
+                "title_tr": "Öneri: Tam Silikon + Ana Destek Kabuğu (Mother Mold)",
+                "ok": True,
+                "production_ready": False,
+                "recommended_operator": "object.easymold_build_silicone_mother_mold",
+                "reason_tr": "Yüksek oranda (>%10) kilitli organik cepler için esnek silikon + 2-parçalı destek kabuğu önerilir.",
+            })
 
     memory_after = mm.get_system_memory_info()
     ok = bool(best_result and best_result.get("ok", False))
@@ -431,6 +584,8 @@ def generate_best_regional_candidate(
         "result": best_result,
         "collection": best_collection,
         "candidates": summaries,
+        "pareto_frontier": pareto_frontier,
+        "rejected_candidates": rejected_candidates,
         "alternatives": alternatives,
         "parting_plan_summary": plan.get("summary_tr", "") if isinstance(plan, dict) else "",
         "stopped_reason": stopped_reason,
@@ -447,3 +602,21 @@ def generate_best_regional_candidate(
         ),
         "engine_version": ENGINE_VERSION,
     }
+
+
+def write_rejected_candidates_json(out_path: str, selector_result: Dict[str, Any]) -> str:
+    """Persist structured `rejected_candidates.json` for full Pareto engineering auditability."""
+    import json
+    import os
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    payload = {
+        "schema": "easymold.v8.rejected_candidates",
+        "engine_version": ENGINE_VERSION,
+        "winner_strategy_id": str(((selector_result.get("result") or {}).get("strategy_id")) or ""),
+        "production_ready": bool(selector_result.get("production_ready", False)),
+        "pareto_frontier": list(selector_result.get("pareto_frontier") or []),
+        "rejected_candidates": list(selector_result.get("rejected_candidates") or []),
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+    return out_path

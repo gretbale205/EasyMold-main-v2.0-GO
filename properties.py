@@ -530,25 +530,26 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
     )
     wizard_part_count: bpy.props.EnumProperty(
         name="Parça Sayısı",
-        description="Otomatik kalıp üretiminde hedef parça sayısı",
+        description="Otomatik kalıp üretiminde hedef parça sayısı (Otomatik dışındaki seçimler birebir uygulanır)",
         items=[
-            ('AUTO', "Otomatik", "Model analizine göre parça sayısını otomatik seç"),
+            ('AUTO', "Otomatik", "Model analizine göre parça sayısını Maks Parça sınırına kadar otomatik seç"),
             ('2', "2 Parça", "Klasik 2 parçalı kalıp"),
             ('4', "4 Parça (2×2)", "4 parçalı bölünmüş kalıp"),
             ('6', "6 Parça (2×3)", "6 parçalı bölünmüş kalıp"),
             ('9', "9 Parça (3×3 Alt/Orta/Üst)", "Alt, Orta ve Üst olarak 3 katman × 3 sütun = 9 parçalı kalıp"),
-            ('CUSTOM_XYZ', "Özel X×Y×Z", "X, Y ve Z eksenlerinde istediğiniz parça sayısını belirleyin"),
+            ('CUSTOM_XYZ', "Özel X×Y×Z", "X, Y ve Z eksenlerinde belirlediğiniz parça sayısını birebir uygula"),
+            ('8', "8 Parça (2×2×2)", "8 parçalı (2×2×2) bölünmüş kalıp"),
         ],
         default='AUTO',
     )
     draft_parts_x: bpy.props.IntProperty(
         name="X Parça",
-        description="X eksenindeki kalıp parça sayısı (ör. 9)",
+        description="X eksenindeki kalıp parça sayısı (ör. 6)",
         default=3, min=1, max=12,
     )
     draft_parts_y: bpy.props.IntProperty(
         name="Y Parça",
-        description="Y eksenindeki kalıp parça sayısı (ör. 8)",
+        description="Y eksenindeki kalıp parça sayısı (ör. 3)",
         default=2, min=1, max=12,
     )
     draft_parts_z: bpy.props.IntProperty(
@@ -564,6 +565,7 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
             ('CYLINDER', "Silindir", "Düz silindirik pim + toleranslı yuva"),
             ('SPHERE', "Küre", "Yarım küre hizalama pimi + küresel yuva"),
             ('SQUARE', "Kare", "Dönmeyi engelleyen kare prizma pim + kare yuva"),
+            ('NONE', "Yok (Pimsiz)", "Hizalama pimi oluşturma"),
         ],
         default='CONICAL',
     )
@@ -985,9 +987,114 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
     )
     max_mold_parts: bpy.props.IntProperty(
         name="Maks. Parça Hedefi",
-        description="Aşırı parçalanmayı önlemek için önerilen üst parça sayısı hedefi (2-128)",
-        default=16, min=2, max=128,
+        description="Otomatik modda kilit açma kesimlerinin ulaşabileceği üst parça sayısı hedefi (2-128)",
+        default=24, min=2, max=128,
     )
+    # --- v8.0.2: Thermal-Safe Default CPU Profile (SAFE_2 + BELOW_NORMAL), Guided Method & Gallery ---
+    cpu_safety_profile: bpy.props.EnumProperty(
+        name="CPU Profili",
+        description="İşlemci çekirdek, öncelik ve ısı sınırı (varsayılan Güvenli 2 Çekirdek + düşük öncelik)",
+        items=[
+            ('SAFE_2', "Güvenli (2 Çekirdek)", "En düşük ısı ve kararlılık (2 çekirdek + BELOW_NORMAL öncelik)"),
+            ('BALANCED_4', "Dengeli (4 Çekirdek)", "Hız/ısı dengesi (4 çekirdek + BELOW_NORMAL öncelik)"),
+            ('FULL', "Tam Güç (Tüm Çekirdek)", "Tüm işlemci çekirdeklerini kullan (yüksek ısı/güç yükü)"),
+        ],
+        default='SAFE_2',
+        update=lambda self, ctx: _on_cpu_profile_update(self, ctx),
+    )
+    mold_method_v8: bpy.props.EnumProperty(
+        name="Kalıp Yöntemi",
+        description="Doğrudan çok-parçalı veya hibrit kalıp üretim stratejisi",
+        items=[
+            ('AUTO_PARETO', "Otomatik (Non-Planar + Düzlemsel)", "v8 Non-Planar Graph-Cut ve düzlemsel adayları yarıştırıp en iyisini seç"),
+            ('NONPLANAR', "v8 Non-Planar Graph-Cut", "Eğrisel ayırma yüzeyli doğrudan C++ süpürme kalıbı"),
+            ('PLANAR_FAST', "Hızlı Düzlemsel", "Klasik düzlemsel kesimlerle hızlı üretim"),
+            ('HYBRID_INSERT', "Hibrit (Sert + Lokal Silikon İnsert)", "Sert kalıp + çıkarılamaz kırmızı ceplere lokal esnek silikon insert"),
+            ('KIT_SPLIT', "Geçmeli Karakter Kiti (Parçalı Ürün + Kalıplar)", "Karakteri D-Pim geçmeli alt-parçalara ayırıp her biri için 0-kilitli kalıp üret"),
+        ],
+        default='AUTO_PARETO',
+    )
+    show_manual_tools_easy: bpy.props.BoolProperty(
+        name="Manuel Kes / Birleştir Araçları",
+        description="Kolay Mod içinde manuel kesim çizgileri ve parça birleştirme araçlarını göster/gizle",
+        default=False,
+    )
+    gallery_variant_count: bpy.props.IntProperty(
+        name="Galeri Adedi",
+        description="Tek sahnede çakışmasız yan yana üretilecek farklı kalıp sayısı (1-30; yüksek yüzlü modellerde 5-10 önerilir)",
+        default=30, min=1, max=30,
+    )
+    gallery_cooldown_sec: bpy.props.FloatProperty(
+        name="Soğuma (sn)",
+        description="Her kalıp üretimi arasındaki CPU soğuma ve arayüz yenileme molası (saniye)",
+        default=0.45, min=0.05, max=5.0, precision=2,
+    )
+    kit_max_product_parts: bpy.props.IntProperty(
+        name="Kit Maks. Ürün Parçası",
+        description="Karakterin geçmeli (D-Pim) olarak ayrılabileceği maksimum alt-parça sayısı (2-14)",
+        default=10, min=2, max=14,
+    )
+    kit_max_mold_parts_per_sub: bpy.props.IntProperty(
+        name="Alt-Kalıp Maks. Parça",
+        description="Her bir kit alt-parçasının kalıbı için izin verilen maksimum kalıp parçası (2-10)",
+        default=6, min=2, max=10,
+    )
+    kit_joint_clearance_mm: bpy.props.FloatProperty(
+        name="Geçme Boşluğu (mm)",
+        description="Ürün parçalarındaki D-Pim erkek/dişi geçme eklemlerinin tolerans boşluğu (mm)",
+        default=0.25, min=0.10, max=0.60, precision=2,
+    )
+    manual_cut_angle_deg: bpy.props.FloatProperty(
+        name="Kesim Açısı (°)",
+        description="Yeni eklenecek +X/+Y/+Z veya Simetrik kesim düzleminin eğim açısı (-85°..+85°)",
+        default=0.0, min=-85.0, max=85.0, precision=1,
+    )
+    manual_cut_at_cursor: bpy.props.BoolProperty(
+        name="3B İmleçte Ekle",
+        description="İşaretliyse yeni kesim düzlemi doğrudan sahnedeki 3B İmleç (Shift+Sağ Tık) konumunda oluşturulur",
+        default=False,
+    )
+    auto_repin_after_cut: bpy.props.BoolProperty(
+        name="Yeni Kesime Pim Ekle",
+        description="Manuel kesim uygulandıktan sonra yeni oluşan birleşim yüzeyine otomatik C++ hizalama pimi ekle",
+        default=True,
+    )
+    # --- v8.3.0: Interactive Draggable Pour Spout & Air Vent Placement Controls ---
+    channel_placement_mode: bpy.props.EnumProperty(
+        name="Kanal Yerleşimi",
+        description="Dolum ağzı ve hava deliklerinin otomatik mi yoksa sahnede sürüklediğiniz 3B tutamaçlara göre mi açılacağını belirler",
+        items=[
+            ('CUSTOM_HANDLES', "Tutamaç Varsa Özel (Yoksa Oto)", "Sahnede sürüklediğiniz Dolum/Hava tutamacı varsa tam o konumlarda açar, yoksa otomatik yerleştirir"),
+            ('AUTO', "Daima Otomatik", "Dolum ağzını üst tepeye, hava deliklerini otomatik yüksek noktalara aç"),
+            ('MANUAL_ONLY', "Yalnızca Manuel (Delik Açma)", "Kalıbı deliksiz üretir; istediğiniz konuma Dolum/Hava tutamacı sürükleyip 'Kanalları İşle' ile açarsınız"),
+        ],
+        default='CUSTOM_HANDLES',
+    )
+    custom_pour_diameter_mm: bpy.props.FloatProperty(
+        name="Dolum Ağzı Çapı (mm)",
+        description="Dolum kanalı (sprue) giriş çapı (mm; üst huni otomatik genişler)",
+        default=7.0, min=2.0, max=30.0, soft_max=18.0, precision=1,
+    )
+    show_channel_tools_easy: bpy.props.BoolProperty(
+        name="Dolum & Hava Kanalı Konumları",
+        description="Dolum ağzı ve hava deliklerini 3B sahnede istediğiniz noktaya sürükleme araçlarını göster/gizle",
+        default=True,
+    )
+
+
+def _on_cpu_profile_update(props, context):
+    try:
+        from . import native_geometry_bridge as ngb
+        res = ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2"))
+        if context is not None and getattr(context, "scene", None) is not None:
+            r = context.scene.render
+            if res.get("profile") == "FULL":
+                r.threads_mode = 'AUTO'
+            else:
+                r.threads_mode = 'FIXED'
+                r.threads = max(1, int(res.get("threads", 2)))
+    except Exception:
+        pass
 
 
 def _on_layer_update(props, context):
@@ -1351,6 +1458,7 @@ def register():
     # Progress of the running operation, shown in the panel.
     wm = bpy.types.WindowManager
     wm.easymold_running = bpy.props.BoolProperty(default=False)
+    wm.easymold_cancel_requested = bpy.props.BoolProperty(default=False)
     wm.easymold_progress = bpy.props.FloatProperty(default=0.0, min=0.0, max=1.0)
     wm.easymold_status = bpy.props.StringProperty(default="")
 
@@ -1359,6 +1467,8 @@ def unregister():
     wm = bpy.types.WindowManager
     del wm.easymold_status
     del wm.easymold_progress
+    if hasattr(wm, "easymold_cancel_requested"):
+        del wm.easymold_cancel_requested
     del wm.easymold_running
     del bpy.types.Object.easymold_radius
     for rprop in _SCENE_REPORT_PROPS:

@@ -61,6 +61,8 @@ def assembled_parts_context(parts: List[Any]):
                 shift_vec = Vector(shift_copy)
                 if shift_vec.length > 1e-7:
                     obj.location = obj.location - shift_vec
+                    if "easymold_explode_shift" in obj:
+                        del obj["easymold_explode_shift"]
                     moved_any = True
         if moved_any and bpy.context.view_layer is not None:
             bpy.context.view_layer.update()
@@ -402,10 +404,10 @@ def detect_mating_surfaces(
                 if not cand_b:
                     continue
 
-                # Filter to primary mating plane (exclude deeply recessed groove floors)
+                # Filter to primary mating plane (exclude recessed groove floors & 0.25-0.35mm tongue lips)
                 min_d_a = min(d for _fi, d in cand_a)
                 min_d_b = min(d for _fj, d in cand_b)
-                band = 0.35
+                band = 0.15
                 faces_a = sorted(fi for fi, d in cand_a if d <= min_d_a + band)
                 faces_b = sorted(fj for fj, d in cand_b if d <= min_d_b + band)
 
@@ -488,20 +490,84 @@ def analyze_sealing(parts: List[Any], settings: Any = None) -> SealingReport:
                 wc_a, wn_a, area_a, wv_a = face_cache[pa.name]
                 wc_b, wn_b, area_b, wv_b = face_cache[pb.name]
 
-                # Collect gap samples across mating face centers and their vertices
+                # Collect gap samples across mating face centers and ONLY interior overlapping
+                # opposing vertices (fixes false 3-7mm warnings from overhanging polygon corners
+                # or intentional tongue-groove / pin-socket recesses!).
                 gaps: List[float] = []
+                # Compute average mating normal of faces_a and exact reference plane offset of faces_b
+                mate_n_vec = wn_a[faces_a].mean(axis=0)
+                mn_len = float(np.linalg.norm(mate_n_vec))
+                if mn_len > 1e-8:
+                    mate_n_vec = mate_n_vec / mn_len
+                else:
+                    mate_n_vec = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+                # Reference signed plane offset of Piece B's primary mating faces along mate_n_vec
+                b_plane_offsets = wc_b[faces_b] @ mate_n_vec
+                b_plane_ref = float(np.median(b_plane_offsets)) if len(b_plane_offsets) > 0 else None
+
+                # Tight overlap AABB of faces_b (with small 0.25 mm tolerance) so overhanging corners of A are excluded
+                verts_b_ids = set()
+                for fj in faces_b:
+                    verts_b_ids.update(pb.data.polygons[fj].vertices)
+                if verts_b_ids:
+                    pts_b = wv_b[list(verts_b_ids)]
+                    ov_lo = pts_b.min(axis=0) - 0.25
+                    ov_hi = pts_b.max(axis=0) + 0.25
+                else:
+                    ov_lo = np.array([cb_col.bmin.x, cb_col.bmin.y, cb_col.bmin.z], dtype=np.float64) - 0.25
+                    ov_hi = np.array([cb_col.bmax.x, cb_col.bmax.y, cb_col.bmax.z], dtype=np.float64) + 0.25
+
+                def _measure_planar_gap(pt_arr: np.ndarray, loc_v: Vector, nb_norm: Vector, dist_val: float, ref_n: np.ndarray) -> Optional[float]:
+                    ndot = float(ref_n[0] * nb_norm.x + ref_n[1] * nb_norm.y + ref_n[2] * nb_norm.z)
+                    if ndot > -0.78:
+                        return None
+                    loc_arr = np.array([loc_v.x, loc_v.y, loc_v.z], dtype=np.float64)
+                    n_gap = abs(float(np.dot(pt_arr - loc_arr, mate_n_vec)))
+                    # Confirm `loc` actually lies on Piece B's primary mating plane (not a far back wall)
+                    on_b_plane = (
+                        b_plane_ref is not None
+                        and abs(float(np.dot(loc_arr, mate_n_vec)) - b_plane_ref) <= 0.18
+                    )
+                    if on_b_plane:
+                        # Exact normal gap between flush/parallel/oblique mating planes — immune to
+                        # lateral jumps across cavity rims, pin bores, bolt holes, or oblique overhangs,
+                        # while remaining 100% sensitive to real normal separation/warpage!
+                        return n_gap
+                    return min(float(dist_val), n_gap) if dist_val <= 1.5 else float(dist_val)
+
                 sampled_verts = set()
                 for fi in faces_a:
-                    loc, _nb, _tri, dist = cb_col.bvh.find_nearest(Vector(wc_a[fi]))
-                    if loc is not None and math.isfinite(dist):
-                        gaps.append(float(dist))
+                    c_pt = wc_a[fi]
+                    loc, nb_n, _tri, dist = cb_col.bvh.find_nearest(Vector(c_pt))
+                    if loc is not None and nb_n is not None and math.isfinite(dist):
+                        g_val = _measure_planar_gap(c_pt, loc, nb_n, float(dist), wn_a[fi])
+                        if g_val is not None:
+                            gaps.append(g_val)
                     for vi in pa.data.polygons[fi].vertices:
                         sampled_verts.add(vi)
 
                 for vi in sorted(sampled_verts):
-                    loc, _nb, _tri, dist = cb_col.bvh.find_nearest(Vector(wv_a[vi]))
-                    if loc is not None and math.isfinite(dist):
-                        gaps.append(float(dist))
+                    v_pt = wv_a[vi]
+                    # Exclude vertices overhanging outside piece B's mating face footprint
+                    if not (
+                        ov_lo[0] <= v_pt[0] <= ov_hi[0]
+                        and ov_lo[1] <= v_pt[1] <= ov_hi[1]
+                        and ov_lo[2] <= v_pt[2] <= ov_hi[2]
+                    ):
+                        continue
+                    loc, nb_n, _tri, dist = cb_col.bvh.find_nearest(Vector(v_pt))
+                    if loc is not None and nb_n is not None and math.isfinite(dist):
+                        g_val = _measure_planar_gap(v_pt, loc, nb_n, float(dist), mate_n_vec)
+                        if g_val is not None:
+                            gaps.append(g_val)
+
+                # Fallback if all filtered samples missed opposing faces: use raw face-center distances
+                if not gaps:
+                    for fi in faces_a:
+                        loc, _nb, _tri, dist = cb_col.bvh.find_nearest(Vector(wc_a[fi]))
+                        if loc is not None and math.isfinite(dist):
+                            gaps.append(float(dist))
 
                 if not gaps:
                     return SealingReport(
@@ -513,8 +579,9 @@ def analyze_sealing(parts: List[Any], settings: Any = None) -> SealingReport:
                     )
 
                 gap_arr = np.asarray(gaps, dtype=np.float64)
-                gap_max = float(gap_arr.max())
                 gap_p95 = float(np.percentile(gap_arr, 95))
+                # Exclude isolated single-vertex pin/groove outliers > 1.5mm when P95 proves tight contact
+                gap_max = float(gap_arr.max()) if gap_p95 > 0.25 else float(np.percentile(gap_arr, 98))
                 contact_area = float(min(area_a[faces_a].sum(), area_b[faces_b].sum()))
                 seal_path = _mating_perimeter_mm(pa, faces_a, wv_a)
 
