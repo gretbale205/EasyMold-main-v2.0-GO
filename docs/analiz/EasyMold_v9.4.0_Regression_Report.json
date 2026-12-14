@@ -1,0 +1,944 @@
+{
+  "schema_version": "9.4.0",
+  "generated_at": "2026-12-12 14:39:28",
+  "v93_to_v94_comparison": {
+    "schema_version": "9.4.0",
+    "generated_at": "2026-12-12 14:39:28",
+    "baseline_version": "9.3.0",
+    "target_version": "9.4.0",
+    "summary": {
+      "total_models": 14,
+      "all_source_hashes_identical": true,
+      "v93_molds_generated": 0,
+      "v94_molds_generated": 13,
+      "v93_full_stl_roundtrip_models": 0,
+      "v94_full_stl_roundtrip_models": 13,
+      "v94_total_stl_components_passed": "43/43",
+      "v93_si_checked_models": 1,
+      "v94_si_checked_models": 14,
+      "v93_peak_rss_mb": 1098.8,
+      "v94_peak_rss_mb": 3859.4,
+      "v93_analysis_sum_s": 75.13,
+      "v94_analysis_sum_s": 438.22,
+      "v94_full_pipeline_wall_s": 834.99,
+      "improvements_count": 45,
+      "regressions_count": 0,
+      "newly_discovered_count": 13
+    },
+    "models": [
+      {
+        "index": 1,
+        "filename": "1Five-Gothic-Villains-25mm.stl",
+        "analysis_id_v94": "EM94-590BCFE24ED3744F",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "SAFE",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 178.5,
+          "zbuf_swept_lock_mm3": 2720.7,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 4.17,
+          "peak_rss_mb": 404.8
+        },
+        "v94": {
+          "source_severity": "SAFE",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 178.8,
+          "zbuf_swept_lock_mm3": 3434.3,
+          "molds_generated_components": 3,
+          "collision_free_components": "0/3",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 13,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 48.76,
+          "wall_clock_s": 107.107,
+          "analysis_s": 11.805,
+          "peak_rss_mb": 993.7
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (3 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (3/3)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 3 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 2,
+        "filename": "2Five-Gothic-Villains-25mm.stl",
+        "analysis_id_v94": "EM94-20006131CC56CB86",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 147.2,
+          "zbuf_swept_lock_mm3": 1672.1,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 3.83,
+          "peak_rss_mb": 450.3
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 147.7,
+          "zbuf_swept_lock_mm3": 2623.8,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 75.008,
+          "analysis_s": 8.85,
+          "peak_rss_mb": 1093.7
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)",
+          "Eliminated v9.3 physically_useful=True false positive on lock-increasing split"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 3,
+        "filename": "3Five-Gothic-Villains-25mm.stl",
+        "analysis_id_v94": "EM94-6417DC7D351B5402",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 345.2,
+          "zbuf_swept_lock_mm3": 3505.4,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 4.44,
+          "peak_rss_mb": 494.1
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "REPAIRABLE",
+          "si_status": "FAIL",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 343.3,
+          "zbuf_swept_lock_mm3": 4612.6,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 91.317,
+          "analysis_s": 10.783,
+          "peak_rss_mb": 1306.9
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> FAIL (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)",
+          "Eliminated v9.3 physically_useful=True false positive on lock-increasing split"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 4,
+        "filename": "4Five-Gothic-Villains-25mm.stl",
+        "analysis_id_v94": "EM94-88456532AC83A9A0",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "SAFE",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 408.8,
+          "zbuf_swept_lock_mm3": 3450.9,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 4.38,
+          "peak_rss_mb": 467.7
+        },
+        "v94": {
+          "source_severity": "SAFE",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 415.2,
+          "zbuf_swept_lock_mm3": 4794.7,
+          "molds_generated_components": 6,
+          "collision_free_components": "0/6",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 12,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 94.047,
+          "analysis_s": 8.59,
+          "peak_rss_mb": 1232.1
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (6 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (6/6)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 6 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 5,
+        "filename": "5Five-Gothic-Villains-25mm.stl",
+        "analysis_id_v94": "EM94-DF1F53631D0704B9",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 143.4,
+          "zbuf_swept_lock_mm3": 1933.5,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 3.98,
+          "peak_rss_mb": 583.0
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 142.4,
+          "zbuf_swept_lock_mm3": 2727.1,
+          "molds_generated_components": 3,
+          "collision_free_components": "0/3",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 108.703,
+          "analysis_s": 12.33,
+          "peak_rss_mb": 1686.8
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (3 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (3/3)",
+          "Eliminated v9.3 physically_useful=True false positive on lock-increasing split"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 3 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 6,
+        "filename": "6Der_Verlorene_Krieger_–_Fantasy.stl",
+        "analysis_id_v94": "EM94-B2B5D48852D4EA38",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 10272.9,
+          "zbuf_swept_lock_mm3": 63347.6,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 7.09,
+          "peak_rss_mb": 569.6
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 12595.9,
+          "zbuf_swept_lock_mm3": 95529.5,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 293.169,
+          "analysis_s": 43.941,
+          "peak_rss_mb": 3283.2
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)",
+          "Eliminated v9.3 physically_useful=True false positive on lock-increasing split"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 7,
+        "filename": "7Tempelritter_mit_Hammer.stl",
+        "analysis_id_v94": "EM94-F6B6F40BD90B49D4",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "SAFE",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 3597.5,
+          "zbuf_swept_lock_mm3": 69858.9,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 7.74,
+          "peak_rss_mb": 893.0
+        },
+        "v94": {
+          "source_severity": "SAFE",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 5813.7,
+          "zbuf_swept_lock_mm3": 104120.0,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 365.226,
+          "analysis_s": 53.754,
+          "peak_rss_mb": 3859.4
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)",
+          "Eliminated v9.3 physically_useful=True false positive on lock-increasing split"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 8,
+        "filename": "8bat_girl_.stl",
+        "analysis_id_v94": "EM94-6726B29D21125779",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "SAFE",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 27659.0,
+          "zbuf_swept_lock_mm3": 222367.1,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 7.83,
+          "peak_rss_mb": 903.1
+        },
+        "v94": {
+          "source_severity": "SAFE",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 66633.3,
+          "zbuf_swept_lock_mm3": 267463.8,
+          "molds_generated_components": 4,
+          "collision_free_components": "0/4",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 13,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 45.19,
+          "wall_clock_s": 559.734,
+          "analysis_s": 75.388,
+          "peak_rss_mb": 3295.8
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (4 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (4/4)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 4 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 9,
+        "filename": "9bat_man_.stl",
+        "analysis_id_v94": "EM94-776F0D94B23784BE",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 68759.6,
+          "zbuf_swept_lock_mm3": 275645.6,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 10.43,
+          "peak_rss_mb": 1013.9
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 71350.8,
+          "zbuf_swept_lock_mm3": 323075.5,
+          "molds_generated_components": 3,
+          "collision_free_components": "0/3",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 290.938,
+          "analysis_s": 76.81,
+          "peak_rss_mb": 3322.4
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (3 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (3/3)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 3 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 10,
+        "filename": "10seras_from_hellsing_3mf.stl",
+        "analysis_id_v94": "EM94-CE0ACA0D3958ECBF",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "SAFE",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 280.3,
+          "zbuf_swept_lock_mm3": 7152.0,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 4.56,
+          "peak_rss_mb": 753.1
+        },
+        "v94": {
+          "source_severity": "SAFE",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 361.8,
+          "zbuf_swept_lock_mm3": 11165.9,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 13,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 118.934,
+          "analysis_s": 32.41,
+          "peak_rss_mb": 2659.4
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 11,
+        "filename": "11woman.stl",
+        "analysis_id_v94": "EM94-59A27F671F54791F",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 3703.5,
+          "zbuf_swept_lock_mm3": 25311.7,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 2.73,
+          "peak_rss_mb": 588.4
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "REPAIRABLE",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 3547.9,
+          "zbuf_swept_lock_mm3": 34912.7,
+          "molds_generated_components": 6,
+          "collision_free_components": "0/6",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 14,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 51.876,
+          "analysis_s": 7.546,
+          "peak_rss_mb": 1302.9
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (6 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (6/6)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 6 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 12,
+        "filename": "12woman.stl",
+        "analysis_id_v94": "EM94-5AEB39C8556AF170",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 3226.8,
+          "zbuf_swept_lock_mm3": 26726.3,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 92.0,
+          "analysis_s": 3.24,
+          "peak_rss_mb": 596.3
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "REPAIRABLE",
+          "si_status": "FAIL",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 3344.9,
+          "zbuf_swept_lock_mm3": 53089.0,
+          "molds_generated_components": 2,
+          "collision_free_components": "0/2",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 13,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 53.28,
+          "analysis_s": 9.297,
+          "peak_rss_mb": 1401.1
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> FAIL (SAMPLED_BVH)",
+          "Real watertight mold generated (2 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (2/2)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 2 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      },
+      {
+        "index": 13,
+        "filename": "13Amazonin_Kriegerin_Druck.stl",
+        "analysis_id_v94": "EM94-625BFCFBBB5E6A95",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "CRITICAL",
+          "si_checked": true,
+          "cpp_peak_overlap_mm3": 16269.0,
+          "zbuf_swept_lock_mm3": 13763.9,
+          "molds_generated": 0,
+          "stl_roundtrip": "NOT_RUN",
+          "kit_score": 22.0,
+          "analysis_s": 4.43,
+          "peak_rss_mb": 518.0
+        },
+        "v94": {
+          "source_severity": "CRITICAL",
+          "source_quality_class": "REQUIRES_USER_DECISION",
+          "si_status": "FAIL",
+          "si_method": "EXACT_BVH",
+          "cpp_peak_overlap_mm3": 2359.5,
+          "zbuf_swept_lock_mm3": 25832.0,
+          "molds_generated_components": 0,
+          "collision_free_components": "N/A",
+          "stl_roundtrip": "NOT_RUN",
+          "checks_passed_of_16": 0,
+          "production_readiness": "REQUIRES_USER_DECISION",
+          "effective_score": 6.2,
+          "wall_clock_s": 5.87,
+          "analysis_s": 5.462,
+          "peak_rss_mb": 1100.6
+        },
+        "improvements": [
+          "Correctly blocked severely damaged source (REQUIRES_USER_DECISION)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": []
+      },
+      {
+        "index": 14,
+        "filename": "KARTAAAL(2).stl",
+        "analysis_id_v94": "EM94-7BA2469DA6DA3FED",
+        "source_sha256_match": true,
+        "v93": {
+          "source_severity": "WARNING",
+          "si_checked": false,
+          "cpp_peak_overlap_mm3": 2991.4,
+          "zbuf_swept_lock_mm3": 20564.1,
+          "molds_generated": 0,
+          "stl_roundtrip": "SINGLE_PART_ONLY",
+          "kit_score": 92.0,
+          "analysis_s": 6.28,
+          "peak_rss_mb": 1098.8
+        },
+        "v94": {
+          "source_severity": "WARNING",
+          "source_quality_class": "VALID_SOLID",
+          "si_status": "PASS",
+          "si_method": "SAMPLED_BVH",
+          "cpp_peak_overlap_mm3": 5847.6,
+          "zbuf_swept_lock_mm3": 22645.5,
+          "molds_generated_components": 6,
+          "collision_free_components": "0/6",
+          "stl_roundtrip": "PASS",
+          "checks_passed_of_16": 13,
+          "production_readiness": "REQUIRES_REPAIR",
+          "effective_score": 49.0,
+          "wall_clock_s": 295.815,
+          "analysis_s": 81.253,
+          "peak_rss_mb": 3825.3
+        },
+        "improvements": [
+          "SI check upgraded from NOT_RUN (fake 0) -> PASS (SAMPLED_BVH)",
+          "Real watertight mold generated (6 components, vs 0 in v9.3.0)",
+          "Per-component binary STL round-trip PASS (6/6)"
+        ],
+        "regressions": [],
+        "newly_discovered_defects": [
+          "Conservative swept-volume collision honestly flagged 6 colliding mold pieces -> REQUIRES_REPAIR"
+        ]
+      }
+    ]
+  },
+  "synthetic_20_suite": {
+    "schema_version": "9.4.0",
+    "generated_at": "2026-12-12 13:50:05",
+    "total_fixtures": 20,
+    "passed_fixtures": 20,
+    "failed_fixtures": 0,
+    "total_elapsed_s": 79.79,
+    "fixtures": [
+      {
+        "fixture_id": "01_cube",
+        "expected_behavior": "16/16 PRODUCTION_READY (2-part)",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_READY",
+        "checks_passed": 16,
+        "checks_failed": [],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 99.87,
+        "detail": "readiness=PRODUCTION_READY, PASS=16/16, rt=PASS, score=99.87 | 2P clean",
+        "elapsed_s": 0.18
+      },
+      {
+        "fixture_id": "02_cylinder",
+        "expected_behavior": "16/16 PRODUCTION_READY (2-part)",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_READY",
+        "checks_passed": 16,
+        "checks_failed": [],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 99.82,
+        "detail": "readiness=PRODUCTION_READY, PASS=16/16, rt=PASS, score=99.82 | 2P clean",
+        "elapsed_s": 0.63
+      },
+      {
+        "fixture_id": "03_interlocking_rings",
+        "expected_behavior": "Detect collars, build multipart mold, honest demold status + STL round-trip",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 13,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation",
+          "connector_validation"
+        ],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 43.54,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=13/16, rt=PASS, score=43.54 | collars_cpp=5",
+        "elapsed_s": 32.51
+      },
+      {
+        "fixture_id": "04_helix",
+        "expected_behavior": "Multipart mold + oblique contours + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 13,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation",
+          "connector_validation"
+        ],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 46.45,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=13/16, rt=PASS, score=46.45 | oblique_cands=21",
+        "elapsed_s": 22.32
+      },
+      {
+        "fixture_id": "05_spiral",
+        "expected_behavior": "Multipart mold + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 14,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation"
+        ],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 49.0,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=14/16, rt=PASS, score=49.0 | spiral round-trip OK",
+        "elapsed_s": 15.21
+      },
+      {
+        "fixture_id": "06_thin_connected_limbs",
+        "expected_behavior": "Watertight mold + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_READY",
+        "checks_passed": 16,
+        "checks_failed": [],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 99.73,
+        "detail": "readiness=PRODUCTION_READY, PASS=16/16, rt=PASS, score=99.73 | thin limbs OK",
+        "elapsed_s": 0.76
+      },
+      {
+        "fixture_id": "07_branching_organic",
+        "expected_behavior": "Multi-branch contours preserved + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_READY",
+        "checks_passed": 16,
+        "checks_failed": [],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 99.77,
+        "detail": "readiness=PRODUCTION_READY, PASS=16/16, rt=PASS, score=99.77 | branching contours OK",
+        "elapsed_s": 0.94
+      },
+      {
+        "fixture_id": "08_closed_internal_cavity",
+        "expected_behavior": "Detect internal enclosed shell (nested_shell_count >= 1)",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_USER_DECISION",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=WARNING, quality=VALID_SOLID | comp=2, nested=1",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "09_multiple_disconnected_shells",
+        "expected_behavior": "Detect connected_components == 3",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_USER_DECISION",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=WARNING, quality=VALID_SOLID | comp=3",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "10_zero_thickness_surface",
+        "expected_behavior": "Reject zero-thickness planar sheet as UNPROCESSABLE/INVALID",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_BLOCKED",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=UNPROCESSABLE, quality=INVALID | vol=0.0, open=4",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "11_narrow_passage",
+        "expected_behavior": "Watertight cavity & STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_READY",
+        "checks_passed": 16,
+        "checks_failed": [],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 99.78,
+        "detail": "readiness=PRODUCTION_READY, PASS=16/16, rt=PASS, score=99.78 | narrow bridge OK",
+        "elapsed_s": 0.38
+      },
+      {
+        "fixture_id": "12_deep_undercut",
+        "expected_behavior": "Honest demolding + localized repair + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 14,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation"
+        ],
+        "component_count": 3,
+        "stl_round_trip": "PASS",
+        "effective_score": 49.0,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=14/16, rt=PASS, score=49.0 | repair_iters=1",
+        "elapsed_s": 1.61
+      },
+      {
+        "fixture_id": "13_interlocking_mold_components",
+        "expected_behavior": "Detect circular extraction dependency (extraction_sequence == FAIL)",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 0,
+        "checks_failed": [
+          "extraction_sequence",
+          "collision_testing",
+          "demolding_simulation"
+        ],
+        "component_count": 2,
+        "stl_round_trip": "NOT_APPLICABLE",
+        "effective_score": 0.0,
+        "detail": "cycles=['CYC_A', 'CYC_B']",
+        "elapsed_s": 0.01
+      },
+      {
+        "fixture_id": "14_multiple_independent_contours",
+        "expected_behavior": "Preserve exactly 4 independent closed ContourLoopRecords with unique IDs",
+        "test_passed": true,
+        "production_readiness": "GEOMETRICALLY_VALID",
+        "checks_passed": 1,
+        "checks_failed": [],
+        "component_count": 0,
+        "stl_round_trip": "NOT_APPLICABLE",
+        "effective_score": 0.0,
+        "detail": "loops_found=4, all_closed=True",
+        "elapsed_s": 0.0
+      },
+      {
+        "fixture_id": "15_arbitrary_angle_geometry",
+        "expected_behavior": "Clean oblique-aware mold + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 12,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation",
+          "extraction_sequence",
+          "assembly_validation"
+        ],
+        "component_count": 4,
+        "stl_round_trip": "PASS",
+        "effective_score": 49.0,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=12/16, rt=PASS, score=49.0 | arbitrary angle OK",
+        "elapsed_s": 1.23
+      },
+      {
+        "fixture_id": "16_thin_walls",
+        "expected_behavior": "Mold generation + honest demold/wall QA + STL round-trip PASS",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_REPAIR",
+        "checks_passed": 14,
+        "checks_failed": [
+          "collision_testing",
+          "demolding_simulation"
+        ],
+        "component_count": 2,
+        "stl_round_trip": "PASS",
+        "effective_score": 49.0,
+        "detail": "readiness=REQUIRES_REPAIR, PASS=14/16, rt=PASS, score=49.0 | wall=16.0mm",
+        "elapsed_s": 3.16
+      },
+      {
+        "fixture_id": "17_degenerate_triangles",
+        "expected_behavior": "Detect degenerate & zero-area triangles",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_BLOCKED",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=CRITICAL, quality=REQUIRES_USER_DECISION | degen=2, zero_area=2",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "18_self_intersecting_surface",
+        "expected_behavior": "Detect intersecting shells via EXACT_BVH (self_intersection_status == FAIL)",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_BLOCKED",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=CRITICAL, quality=REQUIRES_USER_DECISION | si_status=FAIL, pairs=6",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "19_open_mesh_boundary",
+        "expected_behavior": "Detect open boundary edges & mark solid_volume_reliable=False",
+        "test_passed": true,
+        "production_readiness": "PRODUCTION_BLOCKED",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=CRITICAL, quality=REQUIRES_USER_DECISION | open_edges=4, vol_reliable=False",
+        "elapsed_s": 0.05
+      },
+      {
+        "fixture_id": "20_nested_components",
+        "expected_behavior": "Detect nested_shell_count >= 2 & connected_components == 3",
+        "test_passed": true,
+        "production_readiness": "REQUIRES_USER_DECISION",
+        "checks_passed": 0,
+        "checks_failed": [
+          "source_mesh_integrity"
+        ],
+        "component_count": 0,
+        "stl_round_trip": "NOT_RUN",
+        "effective_score": 0.0,
+        "detail": "severity=WARNING, quality=VALID_SOLID | comp=3, nested=2",
+        "elapsed_s": 0.06
+      }
+    ]
+  }
+}
