@@ -398,7 +398,7 @@ def get_active_cast_profile(props) -> CastMaterialProfile:
         pour_temp_c=temp if temp > 0 else base.pour_temp_c,
         exotherm_peak_c=max(temp, base.exotherm_peak_c) if temp > 0 else base.exotherm_peak_c,
         pot_life_min=base.pot_life_min, cure_time_min=base.cure_time_min,
-        shrinkage_pct=props.shrinkage if props.shrinkage > 0 else base.shrinkage_pct,
+        shrinkage_pct=float(getattr(props, "shrinkage", 0.0)) if float(getattr(props, "shrinkage", 0.0)) > 0 else base.shrinkage_pct,
         density_g_ml=base.density_g_ml, bubble_tendency=base.bubble_tendency,
         recommended_fill_dir=base.recommended_fill_dir,
         recommended_sprue_r_mm=base.recommended_sprue_r_mm,

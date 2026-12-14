@@ -38,17 +38,186 @@ def _flags(props):
     }
 
 
-class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
-    """EasyMold v8.0 — Clean 5-Step Guided Mold Wizard (Simple Mode)."""
+def _draw_v9_mode_bar(layout, props):
+    """Top 3-way segmented workspace switcher: SssKolay (Tam Otomatik) | Kolay | Gelişmiş."""
+    row = layout.row(align=True)
+    row.scale_y = 1.15
+    row.prop(props, "ui_mode_v9", expand=True)
+
+
+class VIEW3D_PT_easymold_ssskolay(bpy.types.Panel):
+    """EasyMold v9.0 — SssKolay (Tam Otomatik Tek Buton) Çalışma Alanı."""
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'EasyMold'
-    bl_label = 'EasyMold v8 — 5 Adım Sihirbaz'
+    bl_label = 'EasyMold v9.4 — SssKolay (Oto)'
 
     @classmethod
     def poll(cls, context):
         props = getattr(getattr(context, "scene", None), "easymold_props", None)
-        return bool(getattr(props, "simple_mode", True))
+        return str(getattr(props, "ui_mode_v9", "EASY")) == 'SSSKOLAY'
+
+    def draw_header(self, context):
+        row = self.layout.row(align=True)
+        row.scale_x = 0.75
+        is_tr = i18n.is_tr()
+        op_tr = row.operator("easymold.set_language", text="TR", depress=is_tr)
+        op_tr.lang = 'TR'
+        op_en = row.operator("easymold.set_language", text="EN", depress=not is_tr)
+        op_en.lang = 'EN'
+
+    def draw(self, context):
+        from . import memory_manager as mm
+        layout = self.layout
+        scene = context.scene
+        props = scene.easymold_props
+        wm = context.window_manager
+
+        _draw_v9_mode_bar(layout, props)
+
+        if wm.easymold_running:
+            layout.progress(factor=wm.easymold_progress, type='BAR', text=wm.easymold_status)
+            r_cn = layout.row()
+            r_cn.alert = True
+            r_cn.operator("object.easymold_cancel_job", text="İptal Et", icon='CANCEL')
+            return
+
+        # 1. Model & Bellek Çubuğu (yalnızca temel bilgi)
+        hbox = layout.box()
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            hbox.label(text="Başlamak için bir 3B model seçin", icon='INFO')
+        else:
+            hbox.label(text=f"Model: {source.name}", icon='MESH_DATA')
+        try:
+            snap = mm.get_telemetry_snapshot()
+            hbox.label(
+                text=f"CPU: {props.cpu_safety_profile} | RAM: {snap['rss_mb']:.0f} MB (Zirve: {snap['peak_rss_mb']:.0f} MB)",
+                icon='SYSTEM',
+            )
+        except Exception:
+            pass
+
+        # 2. Yalnızca 2 Temel Seçim (Teknik kaydırıcı yok!)
+        sbox = layout.box()
+        sbox.prop(props, "wizard_cast_preset", text="Döküm")
+        sbox.prop(props, "wizard_printer_profile", text="Yazıcı")
+
+        # 3. TEK BUTON TAM OTOMATİK KALIP ÜRETİMİ (Bellek Kontrollü Sıralı Hat)
+        abox = layout.box()
+        r_go = abox.row(align=True)
+        r_go.scale_y = 1.6
+        r_go.operator("object.easymold_v9_auto_pipeline", text="Tek Tıkla Tam Otomatik Kalıp", icon='AUTO')
+        r_cn = r_go.row(align=True)
+        r_cn.scale_x = 0.35
+        r_cn.operator("object.easymold_cancel_job", text="", icon='CANCEL')
+        _wrap_label(
+            abox,
+            "Sırayla: 14-Aşamalı Analiz → Kesim → Parçalama → Mikro Birleştir → 7-Kapı QA → İzole Otomatik Düzeltme",
+            icon='INFO', width=36,
+        )
+
+        # 4. Şeffaf Sonuç Kartı & Aşama Özeti
+        raw_pipe = scene.get("easymold_v9_pipeline_json", "")
+        if raw_pipe:
+            try:
+                pdata = json.loads(raw_pipe)
+            except Exception:
+                pdata = None
+            if isinstance(pdata, dict):
+                rbox = layout.box()
+                verd = str(pdata.get("verdict", "PASS"))
+                rbox.alert = (verd == "FAIL")
+                ico = 'CHECKMARK' if verd in ("PASS", "PASS_WITH_WARNINGS") else ('ERROR' if verd == "NEEDS_REVIEW" else 'CANCEL')
+                rbox.label(
+                    text=f"Sonuç: {verd} | {pdata.get('final_piece_count', 0)}p | {pdata.get('pin_count', 0)} Pim | Kilit:{pdata.get('locked_piece_count', 0)}",
+                    icon=ico,
+                )
+                _wrap_label(rbox, str(pdata.get("diff_tr", "")), width=36)
+                rbox.label(
+                    text=f"Süre: {pdata.get('total_duration_s', 0)}s | Zirve RAM: {pdata.get('peak_rss_mb', 0)} MB | Mikro:{pdata.get('micro_piece_count', 0)}",
+                    icon='TIME',
+                )
+                for st in (pdata.get("telemetry") or [])[:6]:
+                    st_ok = st.get("status") in ("PASS", "PASS_WITH_WARNINGS")
+                    rbox.label(
+                        text=f"{st.get('title_tr', '')[:22]} ({st.get('duration_s', 0)}s)",
+                        icon='CHECKMARK' if st_ok else 'INFO',
+                    )
+
+        # 5. Patlama & Birleştirme Animasyonu + Mikro Birleştir + Dışa Aktar
+        active_mold_coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        mbox = layout.box()
+        if active_mold_coll is not None:
+            _pcs = auto_mold_orchestrator.get_group_pieces(active_mold_coll)
+            _pins = len([o for o in active_mold_coll.objects if o.get("easymold_role") == "pin_male"])
+            mbox.label(text=f"Seçili Kalıp: {active_mold_coll.name[:24]} ({len(_pcs)}p, {_pins} Pim)", icon='OUTLINER_COLLECTION')
+
+        r_an = mbox.row(align=True)
+        r_an.scale_y = 1.3
+        r_an.operator("object.easymold_wizard_animation", text="Patlama & Birleştirme Animasyonu", icon='ACTION').mode = 'CYCLE'
+        r_an.operator("object.easymold_clear_mold_animation", text="", icon='TRASH')
+
+        r_ex = mbox.row(align=True)
+        r_ex.operator("object.easymold_wizard_explode_toggle", text="Patlat", icon='MOD_EXPLODE').explode = True
+        r_ex.operator("object.easymold_wizard_explode_toggle", text="Birleştir", icon='SNAP_ON').explode = False
+
+        r_mc = mbox.row(align=True)
+        r_mc.operator("object.easymold_merge_micro_pieces", text="Mikro Birleştir", icon='AUTOMERGE_ON').all_gallery = False
+        r_mc.operator("object.easymold_merge_micro_pieces", text="30'lu Galeri Mikro", icon='MOD_ARRAY').all_gallery = True
+
+        r_exp = mbox.row()
+        r_exp.scale_y = 1.35
+        r_exp.operator("object.easymold_wizard_export", text="Doğrula & Dışa Aktar (STL/3MF)", icon='EXPORT')
+
+        # 6. Kapalı Çekmece: Kalıp Laboratuvarı & Veri Seti (v9)
+        layout.prop(
+            props, "v9_show_lab_drawer",
+            text="Kalıp Laboratuvarı & Veri Seti (v9)",
+            icon='TRIA_DOWN' if props.v9_show_lab_drawer else 'TRIA_RIGHT',
+            emboss=False,
+        )
+        if props.v9_show_lab_drawer:
+            self._draw_v9_lab_drawer(layout, props)
+
+    def _draw_v9_lab_drawer(self, layout, props):
+        lbox = layout.box()
+        lbox.label(text="v9.4 Mühendislik & 16-Kapı Ayarları", icon='PREFERENCES')
+        lbox.prop(props, "v94_printer_preset", text="Süreç")
+        r94 = lbox.row(align=True)
+        r94.prop(props, "v94_enable_oblique_cuts", text="Eğik Kesim")
+        r94.prop(props, "v94_enforce_stl_roundtrip", text="STL Round-Trip")
+        lbox.prop(props, "v94_max_repair_iterations", text="Yerel Onarım Turu")
+        lbox.separator()
+        r_la = lbox.row(align=True)
+        r_la.operator("object.easymold_v9_run_analysis", text="14-Aşama Analiz", icon='VIEWZOOM')
+        r_la.operator("object.easymold_v9_diagnose_failures", text="Hata Teşhisi", icon='ERROR')
+        r_cfg = lbox.row(align=True)
+        r_cfg.prop(props, "v9_max_repair_rounds", text="Onarım Turu")
+        r_cfg.prop(props, "micro_merge_vol_pct", text="Mikro %")
+        lbox.separator()
+        lbox.label(text="Bağımsız Altın Veri Seti (Golden Set)", icon='FILE_FOLDER')
+        lbox.prop(props, "v9_dataset_dir", text="")
+        lbox.operator("object.easymold_v9_export_dataset", text="Kalıbı Veri Setine Kaydet", icon='EXPORT')
+        lbox.separator()
+        lbox.label(text="Fiziksel Döküm Test Geri Bildirimi", icon='TOOL_SETTINGS')
+        lbox.prop(props, "v9_physical_defect_type", text="Kusur")
+        lbox.prop(props, "v9_physical_defect_note", text="Not")
+        lbox.operator("object.easymold_v9_log_physical_defect", text="Fiziksel Hatayı Kaydet & Öneri Al", icon='ADD')
+
+
+class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
+    """EasyMold v8/v9 — Clean 5-Step Guided Mold Wizard (Kolay Mod)."""
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'EasyMold'
+    bl_label = 'EasyMold v9 — 5 Adım Kolay Mod'
+
+    @classmethod
+    def poll(cls, context):
+        props = getattr(getattr(context, "scene", None), "easymold_props", None)
+        mode = str(getattr(props, "ui_mode_v9", "EASY"))
+        return mode == 'EASY' and bool(getattr(props, "simple_mode", True))
 
     def draw_header(self, context):
         row = self.layout.row(align=True)
@@ -73,6 +242,8 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
             r_cn.alert = True
             r_cn.operator("object.easymold_cancel_job", text="İptal Et", icon='CANCEL')
             return
+
+        _draw_v9_mode_bar(layout, props)
 
         # System & Source Header Bar (Source + CPU Profile + Live RAM)
         hbox = layout.box()
@@ -295,6 +466,10 @@ class VIEW3D_PT_easymold_wizard(bpy.types.Panel):
         r_ed.operator("object.easymold_repin_selected_mold", text="Pim Ekle", icon='PINNED')
         r_ed.operator("object.easymold_merge_selected_pieces", text="Birleştir", icon='MOD_BOOLEAN')
         r_ed.operator("object.easymold_auto_repair_mold", text="Onar", icon='TOOL_SETTINGS')
+        r_mc = cbox.row(align=True)
+        r_mc.prop(props, "micro_merge_vol_pct", text="Mikro %")
+        r_mc.operator("object.easymold_merge_micro_pieces", text="Mikro Birleştir", icon='AUTOMERGE_ON').all_gallery = False
+        r_mc.operator("object.easymold_merge_micro_pieces", text="Galeri Mikro", icon='MOD_ARRAY').all_gallery = True
 
     def _draw_channel_handle_drawer(self, b4, props, active_mold_coll):
         from . import channel_handle_engine as che
@@ -350,6 +525,8 @@ class VIEW3D_PT_easymold(bpy.types.Panel):
             layout.progress(factor=wm.easymold_progress, type='BAR', text=wm.easymold_status)
             layout.label(text=tr("Press Esc to cancel"), icon='CANCEL')
             return
+
+        _draw_v9_mode_bar(layout, props)
 
         wrow = layout.row()
         wrow.operator("object.easymold_toggle_simple_mode", text="Kolay Moda Dön (Sihirbaz)", icon='AUTO').enable = True
@@ -1632,9 +1809,109 @@ class VIEW3D_PT_easymold_export(_SubPanel, bpy.types.Panel):
         row.operator("object.easymold_export", text=tr("Export for Printing"), icon='EXPORT')
 
 
+class VIEW3D_PT_easymold_v9_features(bpy.types.Panel):
+    """EasyMold v9.2.0 — Dedicated New Features Window (zero existing features removed!)."""
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'EasyMold'
+    bl_label = 'Yeni Özellikler (v9.2.0)'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(getattr(context, "scene", None), "easymold_props", None) is not None
+
+    def draw(self, context):
+        import json as _json
+        from . import v9_smart_connector_splitter as vscs
+        layout = self.layout
+        scene = context.scene
+        props = scene.easymold_props
+        wm = context.window_manager
+        if wm.easymold_running:
+            layout.label(text="İşlem devam ediyor...", icon='TIME')
+            return
+
+        # 0. v9.1 / v9.2 Tek-Malzeme Sert Kalıp (Bölgesel 2n + Halka Kırıcı)
+        b0 = layout.box()
+        b0.label(text="0. Tek-Malzeme Sert Kalıp & Halka Kırıcı (v9.2)", icon='MOD_SOLIDIFY')
+        b0.prop(props, "v9_single_material_mode", text="Tip")
+        b0.prop(props, "v9_zone_max_even_parts", text="Bölge 2n")
+        r0z = b0.row()
+        r0z.scale_y = 1.25
+        r0z.operator("object.easymold_v9_build_zonal_even_rigid", text="Bölgesel 2n Sert Kalıp (Kanat+Gövde+Alt)", icon='GRID')
+        r0a = b0.row(align=True)
+        r0a.prop(props, "max_mold_parts", text="Maks")
+        r0a.operator("object.easymold_v9_analyze_collars", text="Halka Analizi", icon='VIEWZOOM')
+        r0a.operator("object.easymold_v9_deep_collar_mold", text="Derin BSP", icon='MOD_BUILD')
+        raw_col = scene.get("easymold_v9_collar_json", "")
+        if raw_col:
+            try:
+                cd = _json.loads(raw_col)
+                _wrap_label(b0, cd.get("summary_tr", ""), icon='INFO', width=36)
+            except Exception:
+                pass
+
+        # 1. Kilitli Parça Analizi & Otomatik Çapraz/Optimal Kesim
+        b1 = layout.box()
+        b1.label(text="1. Kilitli Parça & Çapraz Kesim (18 Açı)", icon='MOD_DECIM')
+        r1a = b1.row(align=True)
+        r1a.operator("object.easymold_v9_analyze_locked_parts", text="Kilitli Parçaları Bul", icon='VIEWZOOM')
+        r1a.operator("object.easymold_v9_preview_diagonal_cuts", text="Çapraz Önizle", icon='SHADING_WIRE')
+        r1b = b1.row(align=True)
+        r1b.prop(props, "v9_diag_max_rounds", text="Tur")
+        r1b.operator("object.easymold_v9_auto_diagonal_unlock", text="Oto Çapraz Kes & Düzelt", icon='MOD_EXPLODE')
+        raw_lk = scene.get("easymold_v9_locked_json", "")
+        if raw_lk:
+            try:
+                lk = _json.loads(raw_lk)
+                _wrap_label(b1, lk.get("summary_tr", ""), icon='INFO', width=36)
+                for item in (lk.get("top_locked") or [])[:3]:
+                    b1.label(text=f"• {item['piece'][:18]}: {item['blocked']:.0f}mm³ -> {item['cut_label']} (-{item['reduction_pct']:.0f}%)")
+            except Exception:
+                pass
+
+        # 2. CatPin / BambuStudio Bağlantılı Ürün Bölme & Birleşik Alt-Kalıplar
+        b2 = layout.box()
+        b2.label(text="2. Bağlantılı Ürün Bölme (CatPin / 4-Bölge)", icon='MOD_BOOLEAN')
+        b2.prop(props, "v9_auto_split_strategy", text="Bölme")
+        b2.prop(props, "v9_connector_type", text="Bağlantı")
+        r2a = b2.row(align=True)
+        r2a.prop(props, "v9_connector_clearance_mm", text="Boşluk")
+        r2a.prop(props, "v9_cut_kerf_mm", text="Kerf")
+        r2b = b2.row(align=True)
+        r2b.prop(props, "v9_split_cut_mode", text="Tip")
+        r2b.prop(props, "v9_split_cut_axis", text="Eksen")
+        r2b.prop(props, "v9_split_cut_angle_deg", text="Açı")
+        cuts_n = len(vscs.list_editable_split_cuts(enabled_only=True))
+        r2c = b2.row(align=True)
+        r2c.operator("object.easymold_v9_add_split_cut", text=f"+ Kesim Ekle ({cuts_n})", icon='ADD')
+        r2c.operator("object.easymold_v9_clear_split_cuts", text="Temizle", icon='TRASH')
+        r2d = b2.row(align=True)
+        r2d.scale_y = 1.2
+        op_s1 = r2d.operator("object.easymold_v9_execute_connector_split", text="Bağlantılı Parçala", icon='MOD_EXPLODE')
+        op_s1.build_unified_molds = False
+        op_s2 = r2d.operator("object.easymold_v9_execute_connector_split", text="Parçala + Alt-Kalıp", icon='MOD_BUILD')
+        op_s2.build_unified_molds = True
+
+        # 3. Çok Amaçlı Anti-Puzzle Skor Motoru
+        b3 = layout.box()
+        b3.label(text="3. Skor Motoru (w1·C + w2·N + w3·R + w4·T + w5·D)", icon='GRAPH')
+        b3.operator("object.easymold_v9_evaluate_score", text="Seçili Kalıbı Skorla", icon='CHECKMARK')
+        raw_sc = scene.get("easymold_v9_score_json", "")
+        if raw_sc:
+            try:
+                sc = _json.loads(raw_sc)
+                _wrap_label(b3, sc.get("summary_tr", ""), icon='CHECKMARK' if sc.get("is_demoldable") else 'ERROR', width=36)
+            except Exception:
+                pass
+
+
 classes = (
     EASYMOLD_MT_presets,
+    VIEW3D_PT_easymold_ssskolay,
     VIEW3D_PT_easymold_wizard,
+    VIEW3D_PT_easymold_v9_features,
     VIEW3D_PT_easymold,
     VIEW3D_PT_easymold_usability,
     VIEW3D_PT_easymold_materials_cast,

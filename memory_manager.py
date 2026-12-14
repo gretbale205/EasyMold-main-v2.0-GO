@@ -66,6 +66,69 @@ def get_process_rss_mb() -> float:
     return 0.0
 
 
+_PEAK_RSS_MB: float = 0.0
+
+
+def get_peak_rss_mb() -> float:
+    """Return peak observed process RSS (MiB) via Win32 PeakWorkingSetSize or tracked high-water mark."""
+    global _PEAK_RSS_MB
+    cur = get_process_rss_mb()
+    if cur > _PEAK_RSS_MB:
+        _PEAK_RSS_MB = cur
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                pk = float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0)
+                if pk > _PEAK_RSS_MB:
+                    _PEAK_RSS_MB = pk
+        except Exception:
+            pass
+    return round(_PEAK_RSS_MB, 2)
+
+
+def get_telemetry_snapshot() -> Dict[str, Any]:
+    """Return live process RAM, peak RSS, Blender datablock counts, and cache telemetry (v9.0)."""
+    rss = round(get_process_rss_mb(), 1)
+    peak = round(get_peak_rss_mb(), 1)
+    cache_stats: Dict[str, Any] = {}
+    try:
+        cache_stats = GLOBAL_CACHE.stats() if hasattr(GLOBAL_CACHE, "stats") else {
+            "entries": len(getattr(GLOBAL_CACHE, "_entries", {})),
+        }
+    except Exception:
+        cache_stats = {}
+    return {
+        "rss_mb": rss,
+        "peak_rss_mb": peak,
+        "mesh_count": len(bpy.data.meshes),
+        "object_count": len(bpy.data.objects),
+        "collection_count": len(bpy.data.collections),
+        "cache": cache_stats,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Exact Matrix / Normal Math Helpers
 # ---------------------------------------------------------------------------

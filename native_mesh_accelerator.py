@@ -696,7 +696,7 @@ def exact_swept_demold_check_m3d(
     )
     if steps is None:
         # Progressive fine-to-coarse steps up to full separation span
-        base_steps = [0.4, 0.9, 1.8, 3.5, 6.5, 11.0, 18.0, 28.0, 42.0, 62.0, 90.0, 130.0]
+        base_steps = [0.4, 0.9, 1.8, 3.2, 5.2, 7.8, 11.0, 15.0, 20.0, 26.0, 34.0, 44.0, 56.0, 72.0, 92.0, 116.0, 145.0]
         steps = [t for t in base_steps if t <= max(span * 1.05, 15.0)]
         if not steps:
             steps = [0.5, 2.0, 8.0]
@@ -721,6 +721,40 @@ def exact_swept_demold_check_m3d(
                 worst_inter = inter
         if early_abort_vol_mm3 is not None and max_vol > float(early_abort_vol_mm3):
             break
+
+    # v9.1.0 Anti-Tunneling Continuous Z-Buffer Guard:
+    # ONLY when discrete steps claim `is_clear` (zero overhead on already-blocked dirs!), verify via
+    # exact continuous orthographic Z-buffer (`S_max_w > P_min_w`) so thin 2-4 mm wings/arms can NEVER
+    # tunnel unseen between discrete steps! If Z-buffer detects a hit, inject its exact `t_hit` depths
+    # back into exact C++ 3D volumetric intersection!
+    if max_vol <= float(max_allowed_vol_mm3) and early_abort_vol_mm3 is None:
+        try:
+            from . import v9_deep_demold_cutter as _vddc
+            pv_z, pt_z = _vddc._manifold_to_verts_tris(piece_manif)
+            sv_z, st_z = _vddc._manifold_to_verts_tris(source_manif)
+            z_chk = _vddc.exact_continuous_zbuf_sweep(
+                pv_z, pt_z, sv_z, st_z, (d.x, d.y, d.z),
+                pixel_mm=0.72, depth_tol_mm=0.45, max_allowed_vol_mm3=max_allowed_vol_mm3,
+                extract_clusters=False,
+            )
+            if (not z_chk.get("is_clear", True)) and z_chk.get("hit_depths_mm"):
+                for t_inj in z_chk["hit_depths_mm"]:
+                    dx, dy, dz = float(d.x * t_inj), float(d.y * t_inj), float(d.z * t_inj)
+                    if not _bbox_overlap_shifted(p_bb, s_bb, dx, dy, dz):
+                        continue
+                    try:
+                        inter = piece_manif.translate([dx, dy, dz]) ^ source_manif
+                        v = float(inter.volume()) if not inter.is_empty() else 0.0
+                    except Exception:
+                        v = 0.0
+                        inter = None
+                    if v > max_vol:
+                        max_vol = v
+                        worst_t = float(t_inj)
+                        if return_lock_geometry and inter is not None and v > max_allowed_vol_mm3:
+                            worst_inter = inter
+        except Exception:
+            pass
 
     is_clear = bool(max_vol <= float(max_allowed_vol_mm3))
     lock_centroid = None

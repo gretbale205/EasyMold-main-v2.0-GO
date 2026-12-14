@@ -1890,6 +1890,7 @@ class EASYMOLD_OT_toggle_simple_mode(bpy.types.Operator):
         props = getattr(context.scene, "easymold_props", None)
         if props is not None:
             props.simple_mode = bool(self.enable)
+            props.ui_mode_v9 = 'EASY' if bool(self.enable) else 'ADVANCED'
         return {'FINISHED'}
 
 
@@ -3549,6 +3550,469 @@ class EASYMOLD_OT_clear_channel_handles(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class EASYMOLD_OT_merge_micro_pieces(bpy.types.Operator):
+    bl_idname = "object.easymold_merge_micro_pieces"
+    bl_label = "Mikro Parçaları Büyük Komşularla Birleştir"
+    bl_description = "Seçili kalıptaki (veya tüm 30'lu galerideki) kırılgan mikro parçacıkları en büyük komşu parçalarla C++ manifold3d ile su sızdırmaz birleştirir"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    all_gallery: bpy.props.BoolProperty(name="Tüm 30'lu Galeri", default=False)
+
+    def execute(self, context):
+        from . import micro_piece_merger as mpm
+        props = getattr(context.scene, "easymold_props", None)
+        vol_pct = float(getattr(props, "micro_merge_vol_pct", 3.5) if props else 3.5)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if self.all_gallery:
+            res = mpm.merge_micro_pieces_in_gallery(
+                source=source, context=context, props=props,
+                volume_pct_threshold=vol_pct, check_demold=True, repin_after=False,
+            )
+        else:
+            coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+            res = mpm.merge_micro_pieces_in_mold(
+                coll, source=source, context=context, props=props,
+                volume_pct_threshold=vol_pct, check_demold=True, repin_after=True,
+            )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_run_analysis(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_run_analysis"
+    bl_label = "14-Aşamalı Birleşik Analiz (v9)"
+    bl_description = "Seçili kaynak modeli 14 aşamada (topoloji, görünürlük, undercut, strateji, döküm, yazıcı) analiz eder"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import v9_analysis_pipeline as vap
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            self.report({'WARNING'}, "Önce bir 3B mesh modeli seçin.")
+            return {'CANCELLED'}
+        rep = vap.run_unified_analysis(source, props, context=context)
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = rep.summary_tr[:200]
+        if hasattr(context.scene, "easymold_qa_detailed_report_text"):
+            context.scene.easymold_qa_detailed_report_text = rep.to_text_tr()
+        self.report({'INFO' if rep.overall_status != 'FAIL' else 'WARNING'}, rep.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_auto_pipeline(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_auto_pipeline"
+    bl_label = "Tek Tıkla Tam Otomatik Kalıp Üret (SssKolay)"
+    bl_description = "Sırayla ve bellek kontrollü: 14-Aşamalı Analiz → Kesim & Parçalama → Mikro Parçaları Birleştir → 7-Kapı QA Test → İzole Otomatik Düzeltme & Yeniden Test"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_auto_pipeline as v9p
+        props = getattr(context.scene, "easymold_props", None)
+        wm = context.window_manager
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            self.report({'WARNING'}, "Önce sahneden bir 3B model seçin.")
+            return {'CANCELLED'}
+
+        wm.easymold_cancel_requested = False
+        wm.easymold_running = True
+        wm.easymold_progress = 0.0
+        wm.easymold_status = "SssKolay v9 başlıyor..."
+
+        def _on_prog(frac: float, msg: str) -> None:
+            try:
+                wm.easymold_progress = frac
+                wm.easymold_status = msg
+            except Exception:
+                pass
+
+        max_rnds = int(getattr(props, "v9_max_repair_rounds", 3) if props else 3)
+        job = ngb.JobControl(
+            max_seconds=150.0,
+            cancel_fn=lambda: bool(getattr(wm, "easymold_cancel_requested", False)),
+        )
+        try:
+            res = v9p.run_v9_full_auto_pipeline(
+                source, props, context=context,
+                max_repair_rounds=max_rnds,
+                auto_merge_micros=True,
+                progress_cb=_on_prog,
+                job=job,
+            )
+        finally:
+            wm.easymold_running = False
+            wm.easymold_progress = 0.0
+            wm.easymold_status = ""
+
+        level = 'INFO' if res.get("verdict") in ("PASS", "PASS_WITH_WARNINGS") else 'WARNING'
+        self.report({level}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_diagnose_failures(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_diagnose_failures"
+    bl_label = "Hata Taksonomisi Teşhisi (v9)"
+    bl_description = "Seçili kalıbı 6 hata kategorisinde (GEOMETRY/PARTITION/DEMOLDING/ASSEMBLY/MOLD/PRINT) inceler ve onarım sırası çıkarır"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import mold_qa_validator as mqa, v9_failure_taxonomy as vft
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if coll is None:
+            self.report({'WARNING'}, "Önce bir kalıp modeli seçin.")
+            return {'CANCELLED'}
+        qa = mqa.run_independent_mold_qa(source, coll, props) if source is not None else None
+        diag = vft.diagnose_mold_failures(source, coll, qa, props)
+        try:
+            context.scene["easymold_v9_diagnosis_json"] = json.dumps(diag.to_dict(), ensure_ascii=False)[:32000]
+        except Exception:
+            pass
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = diag.summary_tr[:200]
+        self.report({'INFO' if diag.hard_fail_count == 0 else 'WARNING'}, diag.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_export_dataset(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_export_dataset"
+    bl_label = "Altın Veri Setine Kaydet (v9)"
+    bl_description = "Aktif kaynak model + kalıp parçaları + çekme yönleri + QA raporunu bağımsız EasyMold v9 veri setine kaydeder"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import v9_dataset_manager as vdm
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if source is None or coll is None:
+            self.report({'WARNING'}, "Veri seti kaydı için kaynak model ve kalıp gerekir.")
+            return {'CANCELLED'}
+        raw_dir = str(getattr(props, "v9_dataset_dir", "") or "").strip()
+        ds_dir = bpy.path.abspath(raw_dir) if raw_dir else os.path.join(_resolve_report_dir(context.scene), "easymold_v9_dataset")
+        qa_j = None
+        an_j = None
+        try:
+            if context.scene.get("easymold_v9_pipeline_json"):
+                pj = json.loads(context.scene["easymold_v9_pipeline_json"])
+                qa_j = pj.get("final_diagnosis")
+                an_j = pj.get("analysis")
+        except Exception:
+            pass
+        res = vdm.export_current_mold_to_dataset(
+            ds_dir, source, coll, props=props, qa_report=qa_j, analysis_report=an_j,
+        )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_log_physical_defect(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_log_physical_defect"
+    bl_label = "Fiziksel Döküm Hatasını Kaydet & Öneri Al"
+    bl_description = "Gerçek döküm testinde oluşan hatayı JSON veri setine kaydeder ve deterministik mühendislik düzeltme önerisi verir"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import v9_dataset_manager as vdm
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        raw_dir = str(getattr(props, "v9_dataset_dir", "") or "").strip()
+        ds_dir = bpy.path.abspath(raw_dir) if raw_dir else os.path.join(_resolve_report_dir(context.scene), "easymold_v9_dataset")
+        cur_loc = list(context.scene.cursor.location) if hasattr(context.scene, "cursor") else [0.0, 0.0, 0.0]
+        res = vdm.log_physical_casting_feedback(
+            ds_dir,
+            mold_name=coll.name if coll else (source.name if source else "Unknown"),
+            mold_version=f"v{int(coll.get('easymold_version', 1))}" if coll else "v1",
+            failure_type=str(getattr(props, "v9_physical_defect_type", "air_bubble") if props else "air_bubble"),
+            location_3d=cur_loc,
+            notes_tr=str(getattr(props, "v9_physical_defect_note", "") if props else ""),
+        )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_evaluate_score(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_evaluate_score"
+    bl_label = "Çok Amaçlı Skor Hesapla"
+    bl_description = "Seçili kalıp için Score = w1·C + w2·N + w3·R + w4·T + w5·D malzeme-uyarlamalı anti-puzzle skorunu hesaplar"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import v9_mold_optimizer as vmo
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if coll is None:
+            self.report({'WARNING'}, "Önce skorlanacak bir kalıp seçin.")
+            return {'CANCELLED'}
+        br = vmo.evaluate_mold_score(coll, props=props)
+        try:
+            context.scene["easymold_v9_score_json"] = json.dumps(br.to_dict(), ensure_ascii=False)
+        except Exception:
+            pass
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = br.summary_tr[:200]
+        self.report({'INFO' if br.is_demoldable else 'WARNING'}, br.summary_tr)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_analyze_locked_parts(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_analyze_locked_parts"
+    bl_label = "Kilitli Parçaları Bul (v9.0.2)"
+    bl_description = "Seçili kalıpta hangi parçaların kilitli olduğunu C++ ile tespit edip her biri için en iyi çapraz/eğik kesim açısını hesaplar"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_locked_part_solver as vlps
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if source is None or coll is None:
+            self.report({'WARNING'}, "Önce kilit analizi yapılacak bir kalıp seçin.")
+            return {'CANCELLED'}
+        res = vlps.analyze_locked_parts(coll, source, context=context, props=props, compute_best_cuts=True)
+        try:
+            context.scene["easymold_v9_locked_json"] = json.dumps({
+                "collection": res.get("collection", ""),
+                "piece_count": res.get("piece_count", 0),
+                "locked_count": res.get("locked_count", 0),
+                "solvable_count": res.get("solvable_count", 0),
+                "total_blocked_vol_mm3": res.get("total_blocked_vol_mm3", 0.0),
+                "summary_tr": res.get("summary_tr", ""),
+                "top_locked": [
+                    {
+                        "piece": x["piece_name"],
+                        "blocked": x["blocked_vol_mm3"],
+                        "cut_label": (x.get("recommended_cut") or {}).get("label", "—"),
+                        "reduction_pct": (x.get("recommended_cut") or {}).get("reduction_pct", 0.0),
+                    }
+                    for x in (res.get("locked_parts") or [])[:6]
+                ],
+            }, ensure_ascii=False)
+        except Exception:
+            pass
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("locked_count", 1) == 0 else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_preview_diagonal_cuts(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_preview_diagonal_cuts"
+    bl_label = "Çapraz Kesim Önizle"
+    bl_description = "Kilitli parçaların tam kilit merkezinde optimal çapraz/eğik (45°/PCA) tel kafes kesim düzlemlerini sahnede gösterir"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_locked_part_solver as vlps
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if source is None or coll is None:
+            self.report({'WARNING'}, "Önce çapraz kesim önizlenecek bir kalıp seçin.")
+            return {'CANCELLED'}
+        res = vlps.preview_locked_part_diagonal_cuts(coll, source, context=context, props=props)
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_auto_diagonal_unlock(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_auto_diagonal_unlock"
+    bl_label = "Otomatik Çapraz Kes & Düzelt"
+    bl_description = "Yalnızca kilitli parçaları optimal çapraz/eğik açıyla C++ ile keser, yeni derzleri pimler ve iyileşmezse geri alır"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_locked_part_solver as vlps
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        coll = auto_mold_orchestrator.resolve_mold_group(context=context, source=source)
+        if source is None or coll is None:
+            self.report({'WARNING'}, "Önce kilitleri açılacak bir kalıp seçin.")
+            return {'CANCELLED'}
+        max_r = int(getattr(props, "v9_diag_max_rounds", 2) if props else 2)
+        res = vlps.auto_unlock_locked_parts_diagonal(
+            coll, source, context=context, props=props, max_rounds=max_r, repin_after=True,
+        )
+        try:
+            context.scene["easymold_v9_locked_json"] = json.dumps({
+                "collection": res.get("collection", ""),
+                "piece_count": res.get("pieces_after", 0),
+                "locked_count": res.get("locked_after", 0),
+                "solvable_count": 0,
+                "total_blocked_vol_mm3": res.get("blocked_vol_after_mm3", 0.0),
+                "summary_tr": res.get("summary_tr", ""),
+                "top_locked": [],
+            }, ensure_ascii=False)
+        except Exception:
+            pass
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if not res.get("rolled_back") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_add_split_cut(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_add_split_cut"
+    bl_label = "+ Bağlantılı Kesim Ekle"
+    bl_description = "Kaynak model üzerine G/R ile düzenlenebilir düz, 45° eğik veya eğrisel yay (CatPin/kv1) kesim düzlemi ekler"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import v9_smart_connector_splitter as vscs
+        props = getattr(context.scene, "easymold_props", None)
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None or source.type != "MESH":
+            self.report({'WARNING'}, "Önce geçerli bir 3B kaynak model (MESH) seçin.")
+            return {'CANCELLED'}
+        res = vscs.add_editable_split_cut(
+            source,
+            context=context,
+            mode=str(getattr(props, "v9_split_cut_mode", "PLANE") if props else "PLANE"),
+            axis=str(getattr(props, "v9_split_cut_axis", "X") if props else "X"),
+            angle_deg=float(getattr(props, "v9_split_cut_angle_deg", 0.0) if props else 0.0),
+            connector_type=str(getattr(props, "v9_connector_type", "FLOATING_DOWEL") if props else "FLOATING_DOWEL"),
+            clearance_mm=float(getattr(props, "v9_connector_clearance_mm", 0.25) if props else 0.25),
+            kerf_mm=float(getattr(props, "v9_cut_kerf_mm", 0.0) if props else 0.0),
+            at_cursor=bool(getattr(props, "manual_cut_at_cursor", False) if props else False),
+        )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_clear_split_cuts(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_clear_split_cuts"
+    bl_label = "Kesimleri Temizle"
+    bl_description = "Sahnede eklenen tüm düzenlenebilir v9 ürün bölme kesim düzlemlerini temizler"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import v9_smart_connector_splitter as vscs
+        n = vscs.clear_editable_split_cuts()
+        msg = f"{n} adet v9 ürün bölme kesimi temizlendi."
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = msg
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_execute_connector_split(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_execute_connector_split"
+    bl_label = "Bağlantılı Parçala (CatPin / Bambu)"
+    bl_description = "Modeli bozmadan kopyasını seçili pim/tıkaç/kırlangıç bağlantılarıyla parçalar ve isteğe bağlı her parça için birleşik alt-kalıp üretir"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    build_unified_molds: bpy.props.BoolProperty(
+        name="Birleşik Alt-Kalıpları da Üret",
+        default=False,
+    )
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_smart_connector_splitter as vscs
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None or source.type != "MESH":
+            self.report({'WARNING'}, "Önce geçerli bir 3B kaynak model (MESH) seçin.")
+            return {'CANCELLED'}
+        res = vscs.execute_smart_connector_split(
+            source,
+            context=context,
+            props=props,
+            build_unified_molds=bool(self.build_unified_molds),
+        )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_analyze_collars(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_analyze_collars"
+    bl_label = "Halka & Gerçek Parça Analizi (v9.1)"
+    bl_description = "Sıfır-atlamalı sürekli Z-Buffer ile kanat kökü/kol çevreleyen kapalı halkaları (genus>=1) ve gerçek gereken sert parça sayısını hesaplar"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_deep_demold_cutter as vddc
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None or source.type != "MESH":
+            self.report({'WARNING'}, "Önce geçerli bir 3B kaynak model (MESH) seçin.")
+            return {'CANCELLED'}
+        res = vddc.analyze_collars_and_true_part_count(source, props=props, context=context)
+        try:
+            context.scene["easymold_v9_collar_json"] = json.dumps(res, ensure_ascii=False)
+        except Exception:
+            pass
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("ok") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_deep_collar_mold(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_deep_collar_mold"
+    bl_label = "Derin Halka-Kırıcı Kalıp Üret (v9.1)"
+    bl_description = "Kanat kökü ve kolları saran tüm halkaları (genus>=1) sıfır-atlamalı sürekli tarama ile boydan boya açıp Maks. Parça hedefine kadar böler"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_deep_demold_cutter as vddc
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None or source.type != "MESH":
+            self.report({'WARNING'}, "Önce geçerli bir 3B kaynak model (MESH) seçin.")
+            return {'CANCELLED'}
+        res = vddc.build_deep_collar_free_mold(source, props=props, context=context)
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("production_ready") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
+class EASYMOLD_OT_v9_build_zonal_even_rigid(bpy.types.Operator):
+    bl_idname = "object.easymold_v9_build_zonal_even_rigid"
+    bl_label = "Tek-Malzeme Bölgesel 2n Sert Kalıp (v9.2)"
+    bl_description = "Ürünü bölmeden kalıbı 4 anatomik bölgeye (Kanatlar+Üst Gövde+Alt Pençe) ayırıp her bölgeyi 2 veya katları (2,4,6,8) tam sert parçalara böler"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import native_geometry_bridge as ngb, v9_zonal_even_mold_engine as vzem
+        props = getattr(context.scene, "easymold_props", None)
+        ngb.apply_cpu_profile(getattr(props, "cpu_safety_profile", "SAFE_2") if props else "SAFE_2")
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None or source.type != "MESH":
+            self.report({'WARNING'}, "Önce geçerli bir 3B kaynak model (MESH) seçin.")
+            return {'CANCELLED'}
+        per_z = int(getattr(props, "v9_zone_max_even_parts", "6") if props else "6")
+        res = vzem.build_zonal_even_single_material_rigid_mold(
+            source, props=props, context=context, max_even_per_zone=per_z,
+        )
+        if hasattr(context.scene, "easymold_wizard_short_status"):
+            context.scene.easymold_wizard_short_status = res.get("summary_tr", "")[:200]
+        self.report({'INFO' if res.get("production_ready") else 'WARNING'}, res.get("summary_tr", ""))
+        return {'FINISHED'}
+
+
 classes = (
     EASYMOLD_OT_add_preset,
     EASYMOLD_OT_generate,
@@ -3640,6 +4104,22 @@ classes = (
     EASYMOLD_OT_reveal_channels_for_edit,
     EASYMOLD_OT_apply_channel_handles,
     EASYMOLD_OT_clear_channel_handles,
+    EASYMOLD_OT_merge_micro_pieces,
+    EASYMOLD_OT_v9_run_analysis,
+    EASYMOLD_OT_v9_auto_pipeline,
+    EASYMOLD_OT_v9_diagnose_failures,
+    EASYMOLD_OT_v9_export_dataset,
+    EASYMOLD_OT_v9_log_physical_defect,
+    EASYMOLD_OT_v9_evaluate_score,
+    EASYMOLD_OT_v9_analyze_locked_parts,
+    EASYMOLD_OT_v9_preview_diagonal_cuts,
+    EASYMOLD_OT_v9_auto_diagonal_unlock,
+    EASYMOLD_OT_v9_add_split_cut,
+    EASYMOLD_OT_v9_clear_split_cuts,
+    EASYMOLD_OT_v9_execute_connector_split,
+    EASYMOLD_OT_v9_analyze_collars,
+    EASYMOLD_OT_v9_deep_collar_mold,
+    EASYMOLD_OT_v9_build_zonal_even_rigid,
     EASYMOLD_OT_apply_recommendation,
     EASYMOLD_OT_restore_mold_version,
     EASYMOLD_OT_draft_add_axis_cut,

@@ -501,8 +501,9 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
     # --- Direct mold ---
     simple_mode: bpy.props.BoolProperty(
         name="Kolay Mod",
-        description="Sadece temel 3 adımlı Kalıp Sihirbazı arayüzünü göster (kapalıysa tüm gelişmiş mühendislik panelleri görünür)",
+        description="Sadece temel Kalıp Sihirbazı arayüzünü göster (kapalıysa tüm gelişmiş mühendislik panelleri görünür)",
         default=True,
+        update=lambda self, ctx: _on_simple_mode_update(self, ctx),
     )
     wizard_cast_preset: bpy.props.EnumProperty(
         name="Döküm Malzemesi",
@@ -1080,6 +1081,202 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         description="Dolum ağzı ve hava deliklerini 3B sahnede istediğiniz noktaya sürükleme araçlarını göster/gizle",
         default=True,
     )
+    # --- v9.0.0: 3-Mode Workspace (`SssKolay (Oto)` | `Kolay` | `Gelişmiş`), Micro-Merger & Lab/Dataset ---
+    ui_mode_v9: bpy.props.EnumProperty(
+        name="Çalışma Modu",
+        description="SssKolay (Tam Otomatik Tek Buton), Kolay Mod (5 Adım Sihirbaz) veya Gelişmiş Mod (Tam Kontrol)",
+        items=[
+            ('SSSKOLAY', "SssKolay (Oto)", "Tek butonla tam otomatik, sade ve bellek kontrollü analiz + kesim + mikro birleştirme + test + onarım"),
+            ('EASY', "Kolay", "Mevcut 5 adımlı rehberli sihirbaz, 30'lu galeri, Kit-Split, manuel kesim ve kanal araçları"),
+            ('ADVANCED', "Gelişmiş", "Tüm uzman kalıp, mekanik güvenlik, varyant optimizasyonu ve mühendislik rapor panelleri"),
+        ],
+        default='EASY',
+        update=lambda self, ctx: _on_ui_mode_v9_update(self, ctx),
+    )
+    micro_merge_vol_pct: bpy.props.FloatProperty(
+        name="Mikro Parça Eşiği (%)",
+        description="Toplam kalıp hacminin bu yüzdesinden küçük parçalar yanlarındaki en büyük komşu parçayla birleştirilir",
+        default=3.5, min=0.5, max=15.0, precision=1,
+    )
+    v9_max_repair_rounds: bpy.props.IntProperty(
+        name="Maks. Onarım Turu",
+        description="SssKolay kapalı döngü otomatik düzeltme motorunun izin verilen en fazla onarım turu (0-4)",
+        default=3, min=0, max=4,
+    )
+    v9_show_lab_drawer: bpy.props.BoolProperty(
+        name="Kalıp Laboratuvarı & Veri Seti (v9)",
+        description="14-aşamalı analiz, hata taksonomisi, veri seti kaydı ve fiziksel döküm geri bildirim araçlarını göster",
+        default=False,
+    )
+    v9_dataset_dir: bpy.props.StringProperty(
+        name="Veri Seti Klasörü",
+        description="EasyMold v9 bağımsız Altın Veri Seti (Golden Set) çıktı klasörü (boşsa varsayılan klasör kullanılır)",
+        default="",
+        subtype='DIR_PATH',
+    )
+    v9_physical_defect_type: bpy.props.EnumProperty(
+        name="Fiziksel Döküm Hatası",
+        description="Gerçek döküm denemesinde gözlenen kusur türü",
+        items=[
+            ('air_bubble', "Hava Kabarcığı", "Dökümde hava cebi / kabarcık kaldı"),
+            ('unfilled_tip', "Dolmamış İnce Uç", "Malzeme ince uçlara tam dolmadı"),
+            ('sticking', "Takılma / Çıkmama", "Parça kalıptan zor çıktı veya takıldı"),
+            ('leakage', "Sızıntı", "Birleşim yerinden malzeme sızdı"),
+            ('flash', "Çapak / İz", "Ayrım çizgisinde kalın çapak oluştu"),
+            ('breakage', "Kırılma / Mikro Çip", "İnce kalıp veya ürün parçası kırıldı"),
+        ],
+        default='air_bubble',
+    )
+    v9_physical_defect_note: bpy.props.StringProperty(
+        name="Not",
+        description="Fiziksel döküm denemesine ait kısa usta notu",
+        default="",
+    )
+    # --- v9.0.2: Locked-Part Auto Diagonal Cutter, CatPin/BambuStudio Connectors & Objective Scorer ---
+    v9_diag_max_rounds: bpy.props.IntProperty(
+        name="Çapraz Kilit Turu",
+        description="Kilitli parçaları otomatik çapraz/optimal açıyla kesen döngünün maksimum tur sayısı (1-5)",
+        default=2, min=1, max=5,
+    )
+    v9_connector_type: bpy.props.EnumProperty(
+        name="Bağlantı Tipi",
+        description="CatPin / BambuStudio / kv1-kv4 referanslı kesit bağlantı elemanı tipi",
+        items=[
+            ('FLOATING_DOWEL', "Ayrı Pim + Çift Yuva (kv2/kv4)", "İki yarıya da yuva açar ve ayrı basılabilir pim üretir"),
+            ('TAPERED_CONTOUR_PLUG', "Konik Kontur Tıkaç (kv1/kv3)", "Gerçek kesit konturunu daraltıp eğimli organik geçme üretir"),
+            ('DUAL_ANTI_ROTATION', "Çift Anti-Rotasyon Pim (kv2)", "Kesit ana ekseni boyunca dönmeyi engelleyen ikiz pim"),
+            ('INTEGRATED_CONE', "Entegre Konik Pim (kv1)", "Tek tarafa sabit konik erkek pim + karşıya dişi yuva"),
+            ('HEXAGON', "Altıgen Pim (BambuStudio)", "Dönmeyi önleyen 6 köşeli altıgen geçme"),
+            ('DOVETAIL', "Kırlangıç Geçme (Dovetail)", "Kaymalı kırlangıç kuyruğu mekanik kilitleme"),
+            ('NONE', "Bağlantısız Düz Kesim", "Yalnızca kesim uygula (bağlantı elemanı ekleme)"),
+        ],
+        default='FLOATING_DOWEL',
+    )
+    v9_connector_clearance_mm: bpy.props.FloatProperty(
+        name="Bağlantı Boşluğu (mm)",
+        description="Erkek-dişi pim/tıkaç/kırlangıç geçme tolerans boşluğu (mm)",
+        default=0.25, min=0.10, max=0.80, precision=2,
+    )
+    v9_cut_kerf_mm: bpy.props.FloatProperty(
+        name="Kesim Boşluğu / Kerf (mm)",
+        description="Kesim düzlemi boyunca bırakılacak testere/boşluk payı (0.0 = sıfır kayıp)",
+        default=0.0, min=0.0, max=0.80, precision=2,
+    )
+    v9_split_cut_mode: bpy.props.EnumProperty(
+        name="Kesim Şekli",
+        description="Yeni düzenlenebilir ürün bölme kesiminin geometrisi",
+        items=[
+            ('PLANE', "Düzlem", "Standart düz kesim düzlemi"),
+            ('ANGLED_45', "45° Çapraz / Eğik", "Varsayılan 45° eğimli kol/bilek/kanat kesimi"),
+            ('CURVED_ARC', "Eğrisel Yay (kv1)", "Silindirik yay şeklinde organik yüzey kesimi"),
+        ],
+        default='PLANE',
+    )
+    v9_split_cut_axis: bpy.props.EnumProperty(
+        name="Kesim Ekseni",
+        description="Yeni kesim düzleminin ana ekseni",
+        items=[
+            ('X', "X", "X eksenine dik kesim"),
+            ('Y', "Y", "Y eksenine dik kesim"),
+            ('Z', "Z", "Z eksenine dik kesim"),
+        ],
+        default='X',
+    )
+    v9_split_cut_angle_deg: bpy.props.FloatProperty(
+        name="Kesim Açısı (°)",
+        description="Kesim düzleminin ek eğim açısı (-85°..+85°)",
+        default=0.0, min=-85.0, max=85.0, precision=1,
+    )
+    # --- v9.2.0: 4-Part Anatomical Split & Single-Material Even-Multiple (2n) Zonal Rigid Mold ---
+    v9_auto_split_strategy: bpy.props.EnumProperty(
+        name="Otomatik Bölme Planı",
+        description="Manuel kesim eklenmediğinde ürünün nasıl bölüneceğini belirler",
+        items=[
+            ('AUTO_ANATOMICAL_4P', "4-Bölge Anatomik (Kanat+Gövde+Alt)", "Sol Kanat + Sağ Kanat + Üst Gövde/Baş + Alt Pençe/Taban (4 geçmeli parça)"),
+            ('AUTO_AXIS', "Tek Eksen 3 Parça", "En uzun eksende 2 kalın kök kesimiyle 3 parça"),
+        ],
+        default='AUTO_ANATOMICAL_4P',
+    )
+    v9_zone_max_even_parts: bpy.props.EnumProperty(
+        name="Bölge Başına Parça (2n)",
+        description="Tek-malzeme sert kalıpta her anatomik bölge (Kanat/Gövde/Alt) için maksimum çift parça sayısı (2 veya katları)",
+        items=[
+            ('2', "2 Parça / Bölge (Toplam 8p)", "Her bölge 2 parçalı istiridye (toplam ~8 parça)"),
+            ('4', "4 Parça / Bölge (Toplam 16-18p)", "Her bölge en fazla 4 parçalı (toplam ~16-18 parça)"),
+            ('6', "6 Parça / Bölge (Toplam 24-26p)", "Her bölge en fazla 6 parçalı, Alt Pençe 8p (toplam ~24-26 parça)"),
+            ('8', "8 Parça / Bölge (Toplam 32-34p)", "Her bölge en fazla 8 parçalı, derin kilit çözümü (toplam ~32-34 parça)"),
+        ],
+        default='6',
+    )
+    # --- v9.4.0: Process-Driven Tolerances, Oblique Cuts, Localized Repair & 16-Gate Manufacturing Controls ---
+    v94_printer_preset: bpy.props.EnumProperty(
+        name="Üretim Profili (v9.4)",
+        description="Tolerans, pim boşluğu ve minimum duvar kalınlığını belirleyen 3B yazıcı süreci",
+        items=[
+            ('FDM_04', "FDM 0.4 mm (PLA/PETG)", "0.25 mm pim boşluğu, >=2.4 mm duvar"),
+            ('FDM_02', "FDM 0.2 mm Hassas", "0.16 mm pim boşluğu, >=1.8 mm duvar"),
+            ('SLA_RESIN', "SLA/MSLA Reçine", "0.12 mm pim boşluğu, >=1.6 mm duvar"),
+            ('SLS_NYLON', "SLS PA12 Naylon", "0.18 mm pim boşluğu, >=1.8 mm duvar"),
+        ],
+        default='FDM_04',
+    )
+    v94_enable_oblique_cuts: bpy.props.BoolProperty(
+        name="Eğik / Serbest Açı Kesimler",
+        description="Kilitli bölgelerde ±35°/45° eğik ayrım düzlemleri ve çoklu kontur koruması kullan",
+        default=True,
+    )
+    v94_max_repair_iterations: bpy.props.IntProperty(
+        name="Yerel Onarım Turu",
+        description="Temiz parçaları bozmadan yalnızca çarpışan parçayı düzelten yerel onarım tur limiti (0-6)",
+        default=3, min=0, max=6,
+    )
+    v94_enforce_stl_roundtrip: bpy.props.BoolProperty(
+        name="STL Round-Trip Zorunlu",
+        description="Her ihraç edilen STL bileşenini diskten geri okuyup hacim/topoloji doğrula",
+        default=True,
+    )
+    v9_single_material_mode: bpy.props.EnumProperty(
+        name="Kalıp Malzeme Tipi",
+        description="Bu ürünler tek malzemeden üretilir: Tam Sert (PLA/PETG/Reçine) veya Tam Esnek (Silikon)",
+        items=[
+            ('RIGID_ONLY', "Tek Malzeme — Tam Sert Kalıp", "Yalnızca sert çok-parçalı kalıp (karma silikon yama önermez)"),
+            ('SOFT_ONLY', "Tek Malzeme — Tam Esnek Silikon", "Tam esnek silikon kalıp + 2-parça dış destek kabuğu"),
+        ],
+        default='RIGID_ONLY',
+    )
+
+
+_SYNCING_UI_MODE = False
+
+
+def _on_ui_mode_v9_update(props, context):
+    global _SYNCING_UI_MODE
+    if _SYNCING_UI_MODE:
+        return
+    _SYNCING_UI_MODE = True
+    try:
+        m = str(getattr(props, "ui_mode_v9", "EASY"))
+        target_simple = (m != 'ADVANCED')
+        if bool(getattr(props, "simple_mode", True)) != target_simple:
+            props.simple_mode = target_simple
+    finally:
+        _SYNCING_UI_MODE = False
+
+
+def _on_simple_mode_update(props, context):
+    global _SYNCING_UI_MODE
+    if _SYNCING_UI_MODE:
+        return
+    _SYNCING_UI_MODE = True
+    try:
+        sm = bool(getattr(props, "simple_mode", True))
+        cur = str(getattr(props, "ui_mode_v9", "EASY"))
+        if not sm and cur != 'ADVANCED':
+            props.ui_mode_v9 = 'ADVANCED'
+        elif sm and cur == 'ADVANCED':
+            props.ui_mode_v9 = 'EASY'
+    finally:
+        _SYNCING_UI_MODE = False
 
 
 def _on_cpu_profile_update(props, context):

@@ -1408,8 +1408,63 @@ def build_nonplanar_graphcut_mold(
                         unlock_splits_done += 1
                         made_progress = True
                         break
+                    # v9.0.3 Fallback: If single plane fails on double-curved undercut, try 2-Plane Compound V-Cut!
+                    rem_slots = max_parts_eff - len(piece_states) + 1
+                    if rem_slots >= 3 and (time.perf_counter() - t_unlock0) < (unlock_budget_s - 2.0):
+                        try:
+                            from . import v9_locked_part_solver as _vlps
+                            vkids, vmeta = _vlps.find_compound_two_plane_unlock_m3d(
+                                pm, work_manif, m_ctr, pr,
+                                screen_source_manif=screen_manif,
+                                min_child_vol_mm3=max(min_piece_vol * 0.85, 130.0),
+                                min_child_dim_mm=2.8,
+                                max_total_children=min(4, rem_slots),
+                                max_planes_stage1=(12 if skip_full_qa else 18),
+                                max_planes_stage2=(8 if skip_full_qa else 10),
+                                max_seconds=(3.5 if skip_full_qa else 6.0),
+                            )
+                            if vkids and vmeta.get("found") and int(vmeta.get("locked_children", 99)) <= 1:
+                                piece_states.pop(li)
+                                for ki, (km, kpr) in enumerate(vkids):
+                                    piece_states.append((km, kpr, f"{ptag}_v{rnd}_{ki}"))
+                                unlock_splits_done += 1
+                                made_progress = True
+                                break
+                        except Exception:
+                            pass
                 if not made_progress:
                     break
+
+            # v9.1.0 Deep Zero-Tunneling Collar & Multi-Limb Recursive BSP Fallback:
+            # Whenever single-plane & V-cut unlock still leave locked pieces (e.g. wing-root collars
+            # or multi-limb blocks requiring 12..32 pieces!), run our exact continuous Z-buffer BSP
+            # collar-breaker up to `max_parts_eff`!
+            rem_locked_np = [i for i, (_pm, pr, _tg) in enumerate(piece_states) if not pr.get("is_clear", False)]
+            if rem_locked_np and len(piece_states) < max_parts_eff:
+                try:
+                    from . import v9_deep_demold_cutter as _vddc
+                    blk_before_bsp = sum(float(pr.get("blocked_vol_mm3", 0.0)) for _pm, pr, _tg in piece_states if not pr.get("is_clear", False))
+                    dec_bsp = _vddc.deep_unlock_mold_recursive_m3d(
+                        [pm for pm, _pr, _tg in piece_states],
+                        work_manif, m_ctr,
+                        max_parts=max_parts_eff,
+                        min_child_vol_mm3=max(min_piece_vol * 0.80, 120.0),
+                        min_child_dim_mm=2.8,
+                        pixel_mm=0.75,
+                        max_seconds=(14.0 if skip_full_qa else 48.0),
+                        enable_merge_back=True,
+                    )
+                    if dec_bsp.get("ok") and (
+                        dec_bsp["locked_count"] < len(rem_locked_np)
+                        or dec_bsp["total_blocked_vol_mm3"] < blk_before_bsp * 0.85
+                    ):
+                        piece_states = [
+                            (pm_d, pr_d, f"bsp_{tg_d}")
+                            for pm_d, pr_d, tg_d in dec_bsp["states"]
+                        ]
+                        unlock_splits_done += int(dec_bsp.get("splits_done", 0))
+                except Exception:
+                    pass
 
         # 4B. Anti-Micro-Sliver & Empty-Corner Consolidation strictly honoring `props.merge_sliver_pct`!
         #     NEVER force 1.8% merging when user set `merge_sliver_pct == 0.0`!

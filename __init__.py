@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Metadata lives in blender_manifest.toml (Blender extension format).
-__version__ = "8.3.0"
+__version__ = "9.4.1"
 bl_info = {
     "name": "EasyMold",
     "author": "Eddy Moncada Garcia",
-    "version": (8, 3, 0),
+    "version": (9, 4, 1),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > EasyMold",
-    "description": "Autonomous non-planar C++ manifold & hybrid mold engineering platform",
+    "description": "16-gate verified multipart & automated Kit-Split mold engine with oblique parting, swept demolding & STL round-trip",
     "category": "Mesh",
 }
 
@@ -28,6 +28,22 @@ if "bpy" in locals():
         importlib.reload(channel_handle_engine)
     except NameError:
         from . import channel_handle_engine
+    for _v9_mod in (
+        "micro_piece_merger", "v93_data_contracts", "v94_validation_contracts",
+        "v93_source_validator", "v93_collar_localizer", "v93_anatomical_segmenter",
+        "v93_anatomical_cutter", "v93_kit_and_demold_engine",
+        "v94_oblique_cut_and_mold_engine", "v94_swept_demold_simulator",
+        "v94_local_repair_engine", "v94_manufacturing_pipeline",
+        "v941_kit_production_engine",
+        "v9_analysis_pipeline", "v9_failure_taxonomy",
+        "v9_auto_pipeline", "v9_dataset_manager",
+        "v9_mold_optimizer", "v9_locked_part_solver", "v9_smart_connector_splitter",
+        "v9_deep_demold_cutter", "v9_zonal_even_mold_engine",
+    ):
+        try:
+            importlib.reload(locals()[_v9_mod])
+        except KeyError:
+            importlib.import_module(f".{_v9_mod}", __name__)
     importlib.reload(exact_swept_oracle)
     importlib.reload(topology_anatomy_analyzer)
     importlib.reload(robust_predicates)
@@ -106,7 +122,7 @@ if "bpy" in locals():
 else:
     import os
     import bpy
-    from . import (i18n, memory_manager, native_geometry_bridge, native_mesh_accelerator, mesh_proxy_engine, visibility_feasibility_engine, nonplanar_mold_engine, mold_gallery_30_engine, character_kit_mold_engine, channel_handle_engine, exact_swept_oracle, topology_anatomy_analyzer, robust_predicates, spatial_index, mold_merge_engine, regional_freeform_mold_engine, adaptive_region_selector, anatomical_region_visualizer, anatomy_cut_planner, geometric_parting_planner, failure_diagnostics, quality_gate_engine, draft_prototype_tester, hybrid_workflow_engine, analysis, collision_engine, demolding_engine,
+    from . import (i18n, memory_manager, native_geometry_bridge, native_mesh_accelerator, mesh_proxy_engine, visibility_feasibility_engine, nonplanar_mold_engine, mold_gallery_30_engine, character_kit_mold_engine, channel_handle_engine, micro_piece_merger, v93_data_contracts, v94_validation_contracts, v93_source_validator, v93_collar_localizer, v93_anatomical_segmenter, v93_anatomical_cutter, v93_kit_and_demold_engine, v94_oblique_cut_and_mold_engine, v94_swept_demold_simulator, v94_local_repair_engine, v94_manufacturing_pipeline, v941_kit_production_engine, v9_analysis_pipeline, v9_failure_taxonomy, v9_auto_pipeline, v9_dataset_manager, v9_mold_optimizer, v9_locked_part_solver, v9_smart_connector_splitter, v9_deep_demold_cutter, v9_zonal_even_mold_engine, exact_swept_oracle, topology_anatomy_analyzer, robust_predicates, spatial_index, mold_merge_engine, regional_freeform_mold_engine, adaptive_region_selector, anatomical_region_visualizer, anatomy_cut_planner, geometric_parting_planner, failure_diagnostics, quality_gate_engine, draft_prototype_tester, hybrid_workflow_engine, analysis, collision_engine, demolding_engine,
                    parting_line_engine, cutting_engine, multi_part_engine, cut_optimizer,
                    clamping_analysis, fastening_engine, animation_engine,
                    material_profiles, pouring_engine, vent_engine, wall_thickness_engine,
