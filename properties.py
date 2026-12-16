@@ -1235,6 +1235,16 @@ class EasyMoldProperties(bpy.types.PropertyGroup):
         description="Her ihraç edilen STL bileşenini diskten geri okuyup hacim/topoloji doğrula",
         default=True,
     )
+    v95_enable_silhouette_parting: bpy.props.BoolProperty(
+        name="Siluet Eğrisel Ayırma (v9.5)",
+        description="Eğrisel kanat/pelerin/gövde siluetini izleyen ve dış kenarı düz pim flanşlı non-planar ayırma yüzeyi oluştur",
+        default=True,
+    )
+    v95_allow_user_approved_repair: bpy.props.BoolProperty(
+        name="Onaylı Güvenli Onarım (P0)",
+        description="REQUIRES_USER_DECISION hasarlı modellerde yalnızca güvenli onarım kopyasıyla devam et (orijinal mesh değişmez)",
+        default=False,
+    )
     v9_single_material_mode: bpy.props.EnumProperty(
         name="Kalıp Malzeme Tipi",
         description="Bu ürünler tek malzemeden üretilir: Tam Sert (PLA/PETG/Reçine) veya Tam Esnek (Silikon)",

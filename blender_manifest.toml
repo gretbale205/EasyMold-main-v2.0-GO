@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "easymold"
-version = "9.4.1"
+version = "9.5.0"
 name = "EasyMold"
-tagline = "16-gate verified Kit-Split & multipart molds for 3D print"
+tagline = "16-gate Silhouette & Kit-Split molds for 3D printing"
 maintainer = "Eddy Moncada Garcia <eddymoncadagarcia@gmail.com>"
 type = "add-on"
 website = "https://github.com/M1STERS/EasyMold"

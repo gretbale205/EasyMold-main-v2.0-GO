@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Metadata lives in blender_manifest.toml (Blender extension format).
-__version__ = "9.4.1"
+__version__ = "9.5.0"
 bl_info = {
     "name": "EasyMold",
     "author": "Eddy Moncada Garcia",
-    "version": (9, 4, 1),
+    "version": (9, 5, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > EasyMold",
-    "description": "16-gate verified multipart & automated Kit-Split mold engine with oblique parting, swept demolding & STL round-trip",
+    "description": "16-gate verified Silhouette Non-Planar & zero-regression Kit-Split mold engine with swept demolding & STL round-trip",
     "category": "Mesh",
 }
 

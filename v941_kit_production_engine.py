@@ -86,6 +86,86 @@ def _part_lock_eval(proxy_m: Any, margin_mm: float = 6.0) -> Tuple[List[float], 
     return ax, int(r["two_part_mold_collar_genus"]), float(r["two_part_blocked_mm3"]), bool(r["two_part_clear"])
 
 
+def _reattach_detached_islands(
+    hp: Any,
+    hn: Any,
+    orig_shell_count: int = 1,
+    min_island_ratio: float = 0.16,
+) -> Tuple[Any, Any, int, int]:
+    """Re-attach tiny detached fragments (e.g. sliced elbow/feather chips) back across the cut plane to their parent body!
+
+    Returns `(hp_clean, hn_clean, reattached_count, remaining_extra_islands)`.
+    """
+    if _m3d is None or hp is None or hn is None or hp.is_empty() or hn.is_empty():
+        return hp, hn, 0, 0
+
+    def _bbox_touch(a: Sequence[float], b: Sequence[float], pad: float = 0.85) -> bool:
+        return not (
+            a[3] + pad < b[0] or a[0] - pad > b[3]
+            or a[4] + pad < b[1] or a[1] - pad > b[4]
+            or a[5] + pad < b[2] or a[2] - pad > b[5]
+        )
+
+    try:
+        cp = hp.decompose()
+        cn = hn.decompose()
+    except Exception:
+        return hp, hn, 0, 0
+
+    if len(cp) <= 1 and len(cn) <= 1:
+        return hp, hn, 0, 0
+
+    cp.sort(key=lambda m: float(m.volume()), reverse=True)
+    cn.sort(key=lambda m: float(m.volume()), reverse=True)
+    main_p, sats_p = cp[0], cp[1:]
+    main_n, sats_n = cn[0], cn[1:]
+    vp_main = max(1.0, float(main_p.volume()))
+    vn_main = max(1.0, float(main_n.volume()))
+    bb_p = main_p.bounding_box()
+    bb_n = main_n.bounding_box()
+
+    keep_p = [main_p]
+    keep_n = [main_n]
+    move_to_n: List[Any] = []
+    move_to_p: List[Any] = []
+
+    for s in sats_p:
+        sv = float(s.volume())
+        if sv < max(vp_main * min_island_ratio, 65.0) and _bbox_touch(s.bounding_box(), bb_n):
+            move_to_n.append(s)
+        else:
+            keep_p.append(s)
+
+    for s in sats_n:
+        sv = float(s.volume())
+        if sv < max(vn_main * min_island_ratio, 65.0) and _bbox_touch(s.bounding_box(), bb_p):
+            move_to_p.append(s)
+        else:
+            keep_n.append(s)
+
+    reattached = len(move_to_n) + len(move_to_p)
+    if reattached == 0:
+        extra = max(0, (len(cp) + len(cn)) - max(2, orig_shell_count + 1))
+        return hp, hn, 0, extra
+
+    try:
+        list_p = keep_p + move_to_p
+        list_n = keep_n + move_to_n
+        hp_new = list_p[0] if len(list_p) == 1 else _m3d.Manifold.batch_boolean(list_p, _m3d.OpType.Add)
+        hn_new = list_n[0] if len(list_n) == 1 else _m3d.Manifold.batch_boolean(list_n, _m3d.OpType.Add)
+        if hp_new.is_empty() or hn_new.is_empty():
+            return hp, hn, 0, max(0, (len(cp) + len(cn)) - 2)
+        orig_v = float(hp.volume()) + float(hn.volume())
+        new_v = float(hp_new.volume()) + float(hn_new.volume())
+        if not (0.94 <= new_v / max(orig_v, 1.0) <= 1.06):
+            return hp, hn, 0, max(0, (len(cp) + len(cn)) - 2)
+        n_sh = len(hp_new.decompose()) + len(hn_new.decompose())
+        extra = max(0, n_sh - max(2, orig_shell_count + 1))
+        return hp_new, hn_new, reattached, extra
+    except Exception:
+        return hp, hn, 0, max(0, (len(cp) + len(cn)) - 2)
+
+
 def _plane_cuts_bbox(origin: np.ndarray, normal: np.ndarray, bb: Sequence[float], margin: float = 1.0) -> bool:
     dots = []
     for x in (bb[0], bb[3]):
@@ -177,11 +257,17 @@ def split_product_for_moldability_v941(
             nv_a = nv_a / max(float(np.linalg.norm(nv_a)), 1e-6)
             local_cands.append({"cut_id": f"{tgt['part_id']}_{tag}", "family": "PART_LOCAL_OBLIQUE", "origin": t_ctr, "normal": nv_a})
 
-        best_choice = None
-        best_gain_score = 0.0
-        # Screen on ultra-fast 4K-tri proxy with 3 cardinal axes -> allows 4-5 anatomical/oblique splits within seconds!
+        # Screen on ultra-fast 4K-tri proxy with apples-to-apples baseline (4K vs 4K) + island hygiene!
         t_screen = v94d._proxy_manif(t_proxy, tri_limit=4200, tol_mm=0.65)
-        for cand in local_cands[:11]:
+        try:
+            tgt_shells = max(1, len(t_screen.decompose()))
+        except Exception:
+            tgt_shells = 1
+        _s_ax, s_base_gen, s_base_blk, _s_clr = _fast_part_lock_screen(t_screen)
+        base_blk_ref = max(float(s_base_blk), 1.0)
+
+        ranked_choices: List[Tuple[float, Dict[str, Any], Any, float, Any, Any]] = []
+        for cand in local_cands[:12]:
             if (time.perf_counter() - t0) >= float(time_budget_s):
                 break
             org = cand["origin"]
@@ -196,6 +282,10 @@ def split_product_for_moldability_v941(
                 continue
             if hp.is_empty() or hn.is_empty():
                 continue
+            # Cleanly re-attach sliced limb/elbow micro-chips before evaluating volumes & locks!
+            hp, hn, _reatt_s, extra_isl = _reattach_detached_islands(hp, hn, orig_shell_count=tgt_shells)
+            if hp.is_empty() or hn.is_empty() or extra_isl >= 3:
+                continue
             vp, vn = float(hp.volume()), float(hn.volume())
             if vp < min_part_vol or vn < min_part_vol:
                 continue
@@ -207,137 +297,179 @@ def split_product_for_moldability_v941(
             after_gen = gen_p + gen_n
             after_blk = blk_p + blk_n
 
-            # STRICT ANTI-REGRESSION RULE: NEVER accept a cut that increases locked volume!
-            if after_blk > tgt["blocked_mm3"] * 1.01:
+            # Apples-to-apples screening anti-regression rule (4K vs 4K!)
+            if after_blk > base_blk_ref * 1.01:
                 continue
-            blk_drop = tgt["blocked_mm3"] - after_blk
-            gen_drop = tgt["collar_genus"] - after_gen
-            meaningful = (blk_drop >= max(3.0, tgt["blocked_mm3"] * 0.12)) or (gen_drop >= 1 and after_blk <= tgt["blocked_mm3"] * 0.98)
+            blk_drop = base_blk_ref - after_blk
+            gen_drop = s_base_gen - after_gen
+            meaningful = (blk_drop >= max(3.0, base_blk_ref * 0.12)) or (gen_drop >= 1 and after_blk <= base_blk_ref * 0.98)
             if not meaningful:
                 continue
 
-            # Favor cuts that clear at least one child completely + drop maximum blocked volume & collars
+            # Favor cuts that clear children, drop maximum lock, and create ZERO floating fragments!
             clear_bonus = (350.0 if clr_p else 0.0) + (350.0 if clr_n else 0.0)
-            gain_score = blk_drop + gen_drop * 180.0 + clear_bonus
-            if gain_score > best_gain_score:
-                best_gain_score = gain_score
-                best_choice = (cand, ckey, off, (ax_p, gen_p, blk_p, clr_p), (ax_n, gen_n, blk_n, clr_n))
+            island_penalty = float(extra_isl) * 160.0
+            gain_score = blk_drop + gen_drop * 180.0 + clear_bonus - island_penalty
+            if gain_score > 0.0:
+                ranked_choices.append((gain_score, cand, ckey, off, (ax_p, gen_p, blk_p, clr_p), (ax_n, gen_n, blk_n, clr_n)))
 
-        if best_choice is None:
+        ranked_choices.sort(key=lambda item: item[0], reverse=True)
+        if not ranked_choices:
             rejected_cuts.append({"part_id": tgt["part_id"], "reason": "NO_LOCK_REDUCING_CUT_FOUND"})
-            # Mark part skipped so other locked parts can still be tried
             tgt["two_part_clear"] = True  # break loop on this part only
             continue
 
-        cand, ckey, off, eval_p, eval_n = best_choice
-        used_cut_keys.add(ckey)
-        org = cand["origin"]
-        nrm = cand["normal"]
-
-        # Materialize the ACCEPTED winning cut at FULL manufacturing resolution.
-        # FOUNDRY PHYSICS RULE (v9.4.1): ONLY carve an embedded perpendicular dowel socket into a product
-        # sub-part when BOTH halves' optimal mold pull axes align with the cut normal (|dot| >= 0.85)!
-        # Otherwise a perpendicular blind dowel hole creates a rigid mold-lock boss inside a side-pull mold;
-        # keep the cast seam flat (`NONE`) and emit exact `post_cast_dowel_guide` coordinates instead!
+        # Validate top ranked candidates at FULL manufacturing resolution + MANDATORY 12K anti-regression gate!
+        committed_split = False
         full_m = tgt["manif"]
-        full_parts_ok = False
-        conn_applied = False
-        new_dowels: List[Any] = []
-        full_hp, full_hn = None, None
-        dot_p = abs(float(np.dot(np.asarray(eval_p[0], dtype=np.float64), nrm)))
-        dot_n = abs(float(np.dot(np.asarray(eval_n[0], dtype=np.float64), nrm)))
-        dowel_pull_safe = (connector_type != "NONE") and (dot_p >= 0.85) and (dot_n >= 0.85)
+        try:
+            full_shells = max(1, len(full_m.decompose()))
+        except Exception:
+            full_shells = 1
 
-        if dowel_pull_safe:
-            try:
-                res_s = vscs.split_single_manifold_with_seam_connector(
-                    full_m,
-                    Vector((float(org[0]), float(org[1]), float(org[2]))),
-                    Vector((float(nrm[0]), float(nrm[1]), float(nrm[2]))),
-                    cut_mode="PLANE",
-                    connector_type=connector_type,
-                    clearance_mm=clearance_mm,
-                    kerf_mm=0.0,
-                )
-                cparts = [cp for cp in (res_s.get("parts") or []) if (not cp.is_empty()) and float(cp.volume()) >= min_part_vol * 0.85]
-                if len(cparts) >= 2:
-                    pos_list, neg_list = [], []
-                    for cp in cparts:
-                        cbb = cp.bounding_box()
-                        cctr = np.array([(cbb[0] + cbb[3]) * 0.5, (cbb[1] + cbb[4]) * 0.5, (cbb[2] + cbb[5]) * 0.5])
-                        if float(np.dot(cctr - org, nrm)) >= 0.0:
-                            pos_list.append(cp)
-                        else:
-                            neg_list.append(cp)
-                    if pos_list and neg_list:
-                        full_hp = pos_list[0] if len(pos_list) == 1 else _m3d.Manifold.batch_boolean(pos_list, _m3d.OpType.Add)
-                        full_hn = neg_list[0] if len(neg_list) == 1 else _m3d.Manifold.batch_boolean(neg_list, _m3d.OpType.Add)
-                        v_ratio = (float(full_hp.volume()) + float(full_hn.volume())) / max(float(full_m.volume()), 1.0)
-                        if 0.94 <= v_ratio <= 1.06:
-                            full_parts_ok = True
-                            conn_applied = bool(res_s.get("connector_applied"))
-                            new_dowels = list(res_s.get("dowels") or [])
-            except Exception:
-                full_parts_ok = False
+        for _gscore, cand, ckey, off, scr_p, scr_n in ranked_choices[:3]:
+            if (time.perf_counter() - t0) >= float(time_budget_s):
+                break
+            used_cut_keys.add(ckey)
+            org = cand["origin"]
+            nrm = cand["normal"]
 
-        # Clean exact full-resolution planar split (either when dowel would cross-lock side-pull OR fallback!)
-        if not full_parts_ok:
-            try:
-                full_hp, full_hn = full_m.split_by_plane([float(nrm[0]), float(nrm[1]), float(nrm[2])], off)
-                if (not full_hp.is_empty()) and (not full_hn.is_empty()):
-                    full_parts_ok = True
-                    conn_applied = False
-                    new_dowels = []
-            except Exception:
-                full_parts_ok = False
+            # FOUNDRY PHYSICS RULE (v9.4.1+): ONLY carve an embedded perpendicular dowel socket into a product
+            # sub-part when BOTH halves' optimal mold pull axes align with the cut normal (|dot| >= 0.85)!
+            full_parts_ok = False
+            conn_applied = False
+            new_dowels: List[Any] = []
+            full_hp, full_hn = None, None
+            dot_p = abs(float(np.dot(np.asarray(scr_p[0], dtype=np.float64), nrm)))
+            dot_n = abs(float(np.dot(np.asarray(scr_n[0], dtype=np.float64), nrm)))
+            dowel_pull_safe = (connector_type != "NONE") and (dot_p >= 0.85) and (dot_n >= 0.85)
 
-        if not full_parts_ok or full_hp is None or full_hn is None:
-            rejected_cuts.append({"cut_id": cand["cut_id"], "reason": "FULL_RES_SPLIT_FAILED"})
-            continue
+            if dowel_pull_safe:
+                try:
+                    res_s = vscs.split_single_manifold_with_seam_connector(
+                        full_m,
+                        Vector((float(org[0]), float(org[1]), float(org[2]))),
+                        Vector((float(nrm[0]), float(nrm[1]), float(nrm[2]))),
+                        cut_mode="PLANE",
+                        connector_type=connector_type,
+                        clearance_mm=clearance_mm,
+                        kerf_mm=0.0,
+                    )
+                    cparts = [cp for cp in (res_s.get("parts") or []) if (not cp.is_empty()) and float(cp.volume()) >= min_part_vol * 0.85]
+                    if len(cparts) >= 2:
+                        pos_list, neg_list = [], []
+                        for cp in cparts:
+                            cbb = cp.bounding_box()
+                            cctr = np.array([(cbb[0] + cbb[3]) * 0.5, (cbb[1] + cbb[4]) * 0.5, (cbb[2] + cbb[5]) * 0.5])
+                            if float(np.dot(cctr - org, nrm)) >= 0.0:
+                                pos_list.append(cp)
+                            else:
+                                neg_list.append(cp)
+                        if pos_list and neg_list:
+                            full_hp = pos_list[0] if len(pos_list) == 1 else _m3d.Manifold.batch_boolean(pos_list, _m3d.OpType.Add)
+                            full_hn = neg_list[0] if len(neg_list) == 1 else _m3d.Manifold.batch_boolean(neg_list, _m3d.OpType.Add)
+                            v_ratio = (float(full_hp.volume()) + float(full_hn.volume())) / max(float(full_m.volume()), 1.0)
+                            if 0.94 <= v_ratio <= 1.06:
+                                full_parts_ok = True
+                                conn_applied = bool(res_s.get("connector_applied"))
+                                new_dowels = list(res_s.get("dowels") or [])
+                except Exception:
+                    full_parts_ok = False
 
-        # Extract ALL independent closed contour loops on this winning cut plane & run full 7-axis eval on accepted halves!
-        contours = v94m.extract_plane_contours_m3d(full_m, org, nrm, cut_id=cand["cut_id"], parent_component=tgt["part_id"])
-        p_hp = _bounded_proxy(full_hp)
-        p_hn = _bounded_proxy(full_hn)
-        eval_p = _part_lock_eval(p_hp)
-        eval_n = _part_lock_eval(p_hn)
-        parts.pop(tgt_i)
-        parts.append({
-            "part_id": f"KIT_P{len(parts) + 1:02d}",
-            "manif": full_hp,
-            "proxy": p_hp,
-            "best_pull_dir": eval_p[0],
-            "collar_genus": eval_p[1],
-            "blocked_mm3": eval_p[2],
-            "two_part_clear": eval_p[3],
-            "connectors_applied": tgt["connectors_applied"] + (1 if conn_applied else 0),
-        })
-        parts.append({
-            "part_id": f"KIT_P{len(parts) + 1:02d}",
-            "manif": full_hn,
-            "proxy": p_hn,
-            "best_pull_dir": eval_n[0],
-            "collar_genus": eval_n[1],
-            "blocked_mm3": eval_n[2],
-            "two_part_clear": eval_n[3],
-            "connectors_applied": tgt["connectors_applied"] + (1 if conn_applied else 0),
-        })
-        all_dowels.extend(new_dowels)
-        applied_cuts.append({
-            "cut_id": cand["cut_id"],
-            "cut_family": cand["family"],
-            "target_part": tgt["part_id"],
-            "origin_mm": [round(float(x), 2) for x in org],
-            "normal": [round(float(x), 4) for x in nrm],
-            "before_blocked_mm3": round(tgt["blocked_mm3"], 1),
-            "after_sum_blocked_mm3": round(eval_p[2] + eval_n[2], 1),
-            "before_collars": tgt["collar_genus"],
-            "after_sum_collars": eval_p[1] + eval_n[1],
-            "connector_applied": conn_applied,
-            "contours_count": len(contours),
-            "all_contours_valid": all(c["validation_status"] == v94c.CHECK_PASS for c in contours) if contours else False,
-            "contours": contours,
-        })
+            if not full_parts_ok:
+                try:
+                    full_hp, full_hn = full_m.split_by_plane([float(nrm[0]), float(nrm[1]), float(nrm[2])], off)
+                    if (not full_hp.is_empty()) and (not full_hn.is_empty()):
+                        full_parts_ok = True
+                        conn_applied = False
+                        new_dowels = []
+                except Exception:
+                    full_parts_ok = False
+
+            if not full_parts_ok or full_hp is None or full_hn is None:
+                rejected_cuts.append({"cut_id": cand["cut_id"], "reason": "FULL_RES_SPLIT_FAILED"})
+                continue
+
+            # v9.5.0 ISLAND HYGIENE: Re-attach any sliced floating elbow/limb micro-chips back to their parent body!
+            full_hp, full_hn, n_reattached, extra_isl_full = _reattach_detached_islands(
+                full_hp, full_hn, orig_shell_count=full_shells,
+            )
+            if full_hp.is_empty() or full_hn.is_empty() or float(full_hp.volume()) < min_part_vol or float(full_hn.volume()) < min_part_vol:
+                rejected_cuts.append({"cut_id": cand["cut_id"], "reason": "TOO_SMALL_AFTER_ISLAND_CLEANUP"})
+                continue
+
+            # v9.5.0 HARD 12K ANTI-REGRESSION GATE (eliminates #12woman 4K->12K lock regression completely!)
+            p_hp = _bounded_proxy(full_hp, tri_limit=12000, tol_mm=0.35)
+            p_hn = _bounded_proxy(full_hn, tri_limit=12000, tol_mm=0.35)
+            eval_p = _part_lock_eval(p_hp)
+            eval_n = _part_lock_eval(p_hn)
+            after_12k_blk = float(eval_p[2] + eval_n[2])
+            after_12k_gen = int(eval_p[1] + eval_n[1])
+
+            if after_12k_blk > tgt["blocked_mm3"] * 1.005:
+                rejected_cuts.append({
+                    "cut_id": cand["cut_id"],
+                    "reason": f"REJECTED_12K_LOCK_REGRESSION({tgt['blocked_mm3']:.1f}->{after_12k_blk:.1f})",
+                })
+                continue
+
+            blk_drop_12k = tgt["blocked_mm3"] - after_12k_blk
+            gen_drop_12k = tgt["collar_genus"] - after_12k_gen
+            if not (blk_drop_12k >= max(2.5, tgt["blocked_mm3"] * 0.05) or (gen_drop_12k >= 1 and after_12k_blk <= tgt["blocked_mm3"])):
+                rejected_cuts.append({
+                    "cut_id": cand["cut_id"],
+                    "reason": f"REJECTED_12K_INSUFFICIENT_GAIN({tgt['blocked_mm3']:.1f}->{after_12k_blk:.1f})",
+                })
+                continue
+
+            # Extract ALL independent closed contour loops & commit verified split!
+            contours = v94m.extract_plane_contours_m3d(full_m, org, nrm, cut_id=cand["cut_id"], parent_component=tgt["part_id"])
+            parts.pop(tgt_i)
+            parts.append({
+                "part_id": f"KIT_P{len(parts) + 1:02d}",
+                "manif": full_hp,
+                "proxy": p_hp,
+                "best_pull_dir": eval_p[0],
+                "collar_genus": eval_p[1],
+                "blocked_mm3": eval_p[2],
+                "two_part_clear": eval_p[3],
+                "connectors_applied": tgt["connectors_applied"] + (1 if conn_applied else 0),
+                "reattached_islands": n_reattached,
+            })
+            parts.append({
+                "part_id": f"KIT_P{len(parts) + 1:02d}",
+                "manif": full_hn,
+                "proxy": p_hn,
+                "best_pull_dir": eval_n[0],
+                "collar_genus": eval_n[1],
+                "blocked_mm3": eval_n[2],
+                "two_part_clear": eval_n[3],
+                "connectors_applied": tgt["connectors_applied"] + (1 if conn_applied else 0),
+                "reattached_islands": n_reattached,
+            })
+            all_dowels.extend(new_dowels)
+            applied_cuts.append({
+                "cut_id": cand["cut_id"],
+                "cut_family": cand["family"],
+                "target_part": tgt["part_id"],
+                "origin_mm": [round(float(x), 2) for x in org],
+                "normal": [round(float(x), 4) for x in nrm],
+                "before_blocked_mm3": round(tgt["blocked_mm3"], 1),
+                "after_sum_blocked_mm3": round(after_12k_blk, 1),
+                "before_collars": tgt["collar_genus"],
+                "after_sum_collars": after_12k_gen,
+                "reattached_islands": int(n_reattached),
+                "extra_floating_islands": int(extra_isl_full),
+                "connector_applied": conn_applied,
+                "contours_count": len(contours),
+                "all_contours_valid": all(c["validation_status"] == v94c.CHECK_PASS for c in contours) if contours else False,
+                "contours": contours,
+            })
+            committed_split = True
+            break
+
+        if not committed_split:
+            tgt["two_part_clear"] = True  # No verified 12K lock-reducing cut for this part; move to next part!
 
     # Re-index cleanly & compute true conservation / lock reduction
     for idx, p in enumerate(parts, start=1):
@@ -384,8 +516,12 @@ def run_v941_kit_production_pipeline(
     filename: Optional[str] = None,
     precomputed_source_val: Optional[Dict[str, Any]] = None,
     precomputed_rings: Optional[Sequence[Dict[str, Any]]] = None,
+    enable_silhouette_parting: bool = True,
+    allow_user_approved_repair: bool = False,
+    materialize_in_scene: bool = False,
+    context: Any = None,
 ) -> Dict[str, Any]:
-    """Complete v9.4.1 Operation A (Lock-Guided Product Kit-Split) -> Operation B (Per-Subpart 16-Gate Mold Production)."""
+    """Complete v9.5.0 Operation A (Zero-Regression Island-Clean Product Kit-Split) -> Operation B (Silhouette Non-Planar & 16-Gate Mold Production)."""
     t_wall0 = time.perf_counter()
     t_cpu0 = time.process_time()
     peak_rss = mm.get_process_rss_mb()
@@ -416,24 +552,27 @@ def run_v941_kit_production_pipeline(
     timing.analysis_s = round(time.perf_counter() - t0, 3)
     _bump_rss()
 
-    aid = v94c.make_analysis_id(sha, "9.4.1", f"KIT_{printer_profile}_{cast_material}")
+    aid = v94c.make_analysis_id(sha, "9.5.0", f"KIT_{printer_profile}_{cast_material}")
     src_crit = sv["severity"] in ("CRITICAL", "UNPROCESSABLE")
     src_needs_user = sv.get("source_quality_class") == v94c.SRC_REQUIRES_USER_DECISION
+    repair_safe_verified = bool((sv.get("post_repair_summary") or {}).get("repair_safe", False))
+    user_repair_override = bool(allow_user_approved_repair and src_needs_user and repair_safe_verified and wm is not None and not wm.is_empty())
 
-    if src_crit or wm is None or wm.is_empty():
+    if (src_crit and not user_repair_override) or wm is None or wm.is_empty():
         vm_blk = v94c.ValidationMatrixV94()
         vm_blk.set_check("source_mesh_integrity", v94c.CHECK_FAIL, evidence=f"quality={sv.get('source_quality_class')}, severity={sv.get('severity')}")
         timing.wall_clock_s = round(time.perf_counter() - t_wall0, 3)
         timing.cpu_time_s = round(time.process_time() - t_cpu0, 3)
         return {
-            "schema_version": "9.4.1",
+            "schema_version": "9.5.0",
             "analysis_id": aid,
-            "code_version": "9.4.1",
+            "code_version": "9.5.0",
             "engine_version": "manifold3d-3.5.5",
             "unit": "mm",
             "filename": filename or source_obj.name,
             "source_sha256": sha,
             "blocked_by_source_gate": True,
+            "user_approved_repair_applied": False,
             "source_validation": sv,
             "operation_a_product_split": {"ok": False, "skipped_reason": "CRITICAL_SOURCE_BLOCKED"},
             "operation_b_subpart_molds": [],
@@ -490,7 +629,7 @@ def run_v941_kit_production_pipeline(
         tol_p = v94m.ToleranceModelV94.from_profile(max(psz), printer_profile=printer_profile, cast_material=cast_material)
         p_pull = p_rec["best_pull_dir"]
 
-        # Build watertight sub-mold (Stage C)
+        # Build watertight sub-mold (Stage C — v9.5.0 Multi-Offset + Silhouette Non-Planar Parting!)
         tm0 = time.perf_counter()
         m_res = v94m.build_validated_mold_assembly_v94(
             pm,
@@ -500,6 +639,7 @@ def run_v941_kit_production_pipeline(
             max_mold_pieces=max_mold_pieces_per_subpart,
             add_pins=True,
             add_channels=True,
+            enable_silhouette_parting=enable_silhouette_parting,
         )
         sum_mg_s += time.perf_counter() - tm0
 
@@ -510,7 +650,7 @@ def run_v941_kit_production_pipeline(
         )
         sum_dm_s += time.perf_counter() - td0
 
-        # Localized Repair ONLY on failing pieces of this sub-mold (Stage E)
+        # Localized Repair ONLY on failing pieces of this sub-mold (Stage E — v9.5.0 18s budget & pin-safe diverging peel!)
         tr0 = time.perf_counter()
         rep_p = v94r.run_localized_mold_repair_v94(
             pm,
@@ -518,7 +658,7 @@ def run_v941_kit_production_pipeline(
             sim0,
             max_iterations=max_repair_iterations,
             max_total_components=max(max_mold_pieces_per_subpart + 2, 6),
-            time_budget_s=10.0,
+            time_budget_s=18.0,
             vol_tol_mm3=2.0,
         )
         final_c = rep_p["final_components_internal"]
@@ -598,6 +738,7 @@ def run_v941_kit_production_pipeline(
             "product_volume_mm3": round(float(pm.volume()), 2),
             "product_bbox_mm": [round(x, 2) for x in psz],
             "optimal_pull_dir": p_pull,
+            "parting_mode": m_res.get("parting_mode", "PLANAR_CENTER"),
             "pre_mold_2part_collars": p_rec["collar_genus"],
             "pre_mold_2part_blocked_mm3": round(p_rec["blocked_mm3"], 1),
             "mold_component_count": len(final_c),
@@ -611,7 +752,48 @@ def run_v941_kit_production_pipeline(
             "extraction_order": final_s.get("validated_extraction_order"),
             "validation_matrix": vm_pd,
             "engineering_score": sc_p,
+            "_scene_components": final_c if materialize_in_scene else None,
+            "_scene_product": pm if materialize_in_scene else None,
         })
+
+    # Optional: materialize verified mold components & product sub-parts into a Blender collection!
+    scene_collection_name = ""
+    if materialize_in_scene:
+        try:
+            import bpy
+            scn = context.scene if (context is not None and getattr(context, "scene", None)) else bpy.context.scene
+            cname = f"EasyMold_v95_Kit_{source_obj.name[:24]}"
+            coll = bpy.data.collections.get(cname)
+            if coll is not None:
+                for o in list(coll.objects):
+                    bpy.data.objects.remove(o, do_unlink=True)
+            else:
+                coll = bpy.data.collections.new(cname)
+                scn.collection.children.link(coll)
+            scene_collection_name = coll.name
+            coll["easymold_mold_group"] = True
+            coll["easymold_source_name"] = source_obj.name
+            for sr in subpart_reports:
+                for comp in (sr.get("_scene_components") or []):
+                    cm = comp.get("manif")
+                    if cm is None or cm.is_empty():
+                        continue
+                    obj_c = nma.manifold_to_blender_obj(cm, str(comp["component_id"]), coll, is_piece=True)
+                    if obj_c is not None:
+                        obj_c["easymold_role"] = "mold_piece"
+                        obj_c["easymold_part_id"] = sr["part_id"]
+                        obj_c["easymold_pull_dir"] = list(comp.get("pull_direction") or [0.0, 1.0, 0.0])
+                        obj_c["easymold_parting_mode"] = sr.get("parting_mode", "PLANAR")
+                sr.pop("_scene_components", None)
+                sr.pop("_scene_product", None)
+        except Exception:
+            for sr in subpart_reports:
+                sr.pop("_scene_components", None)
+                sr.pop("_scene_product", None)
+    else:
+        for sr in subpart_reports:
+            sr.pop("_scene_components", None)
+            sr.pop("_scene_product", None)
 
     timing.mold_generation_s = round(sum_mg_s, 3)
     timing.demold_simulation_s = round(sum_dm_s, 3)
@@ -641,14 +823,16 @@ def run_v941_kit_production_pipeline(
     opA_clean = {k: v for k, v in opA.items() if k not in ("parts_internal", "dowels_internal")}
 
     return {
-        "schema_version": "9.4.1",
+        "schema_version": "9.5.0",
         "analysis_id": aid,
-        "code_version": "9.4.1",
+        "code_version": "9.5.0",
         "engine_version": "manifold3d-3.5.5",
         "unit": "mm",
         "filename": filename or source_obj.name,
         "source_sha256": sha,
         "blocked_by_source_gate": False,
+        "user_approved_repair_applied": user_repair_override,
+        "collection_name": scene_collection_name,
         "source_validation": sv,
         "operation_a_product_split": opA_clean,
         "operation_b_subpart_molds": subpart_reports,

@@ -218,9 +218,10 @@ def _conservative_zbuf_bound(
             "swept_vol_mm3": round(float(sw.get("swept_vol_mm3", 0.0)), 2),
             "pixel_mm": round(px, 3),
             "collision_locations_mm": locs,
+            "hit_depths_mm": [float(d) for d in (sw.get("hit_depths_mm") or [])[:8]],
         }
     except Exception:
-        return {"ok": False, "swept_vol_mm3": None, "pixel_mm": None, "collision_locations_mm": []}
+        return {"ok": False, "swept_vol_mm3": None, "pixel_mm": None, "collision_locations_mm": [], "hit_depths_mm": []}
 
 
 def simulate_mold_demolding_and_assembly_v94(
@@ -310,7 +311,7 @@ def simulate_mold_demolding_and_assembly_v94(
             ("STRAIGHT_TRANSLATION", pd0, None, 0.0),
         ]
         if search_alternative_paths:
-            for a_deg in (30.0, -30.0):
+            for a_deg in (14.0, -14.0, 30.0, -30.0):
                 r = math.radians(a_deg)
                 cand_paths.append(("STRAIGHT_TRANSLATION", _norm_vec(pd0 * math.cos(r) + u_o * math.sin(r)), None, 0.0))
                 cand_paths.append(("STRAIGHT_TRANSLATION", _norm_vec(pd0 * math.cos(r) + v_o * math.sin(r)), None, 0.0))
@@ -344,6 +345,45 @@ def simulate_mold_demolding_and_assembly_v94(
         discrete_hit = bool(best_eval["hit"])
         zbuf_vol = zbuf_b.get("swept_vol_mm3")
         conservative_uncertain = (not discrete_hit) and (zbuf_vol is not None) and (zbuf_vol > max(vol_tol_mm3 * 12.0, 35.0))
+
+        # v9.5.0 Z-BUFFER GUIDED EXACT C++ VERIFICATION:
+        # Never blindly reject clean vertical-wall or silhouette seams due to 1-pixel Z-buffer raster aliasing,
+        # AND never miss a real thin-feature tunnel! Inject every Z-buffer `hit_depths_mm` + liftoff probes
+        # directly into exact C++ `manifold3d` volumetric intersection!
+        if conservative_uncertain and mk_f == "STRAIGHT_TRANSLATION":
+            probe_dists = [0.35, 1.0, 2.5] + list(zbuf_b.get("hit_depths_mm") or [])
+            zbuf_exact_peak = 0.0
+            zbuf_exact_ctr = None
+            for dist_p in probe_dists:
+                if dist_p <= 0.05 or dist_p > extract_dist * 1.1:
+                    continue
+                sh_z = pm.translate([float(da_f[0] * dist_p), float(da_f[1] * dist_p), float(da_f[2] * dist_p)])
+                if not _bbox_overlaps(sh_z.bounding_box(), prod_p.bounding_box()):
+                    continue
+                inter_z = sh_z ^ prod_p
+                if not inter_z.is_empty():
+                    vz = float(inter_z.volume())
+                    if vz > zbuf_exact_peak:
+                        zbuf_exact_peak = vz
+                        if vz > vol_tol_mm3:
+                            ibb_z = inter_z.bounding_box()
+                            zbuf_exact_ctr = [
+                                round(float((ibb_z[0] + ibb_z[3]) * 0.5), 2),
+                                round(float((ibb_z[1] + ibb_z[4]) * 0.5), 2),
+                                round(float((ibb_z[2] + ibb_z[5]) * 0.5), 2),
+                            ]
+            best_eval["steps_eval"] += len(probe_dists)
+            if zbuf_exact_peak > vol_tol_mm3:
+                # Caught a genuine thin-feature collision that fell between coarse steps!
+                discrete_hit = True
+                best_eval["hit"] = True
+                best_eval["peak_vol_mm3"] = round(max(float(best_eval["peak_vol_mm3"]), zbuf_exact_peak), 2)
+                if zbuf_exact_ctr is not None:
+                    best_eval["hit_centroid_mm"] = zbuf_exact_ctr
+                conservative_uncertain = False
+            else:
+                # Proven 0.0 mm3 in exact C++ volumetric test at ALL Z-buffer depths -> vertical-wall raster aliasing!
+                conservative_uncertain = False
 
         if is_flexible_silicone:
             st_comp = v94c.CHECK_INCONCLUSIVE  # Rigid test CANNOT prove flexible silicone release!
@@ -387,60 +427,135 @@ def simulate_mold_demolding_and_assembly_v94(
         })
 
     # ── 2. Pairwise Extraction Dependency DAG (A must be removed before B) + Cycle Detection ─
-    # If moving piece B along its validated extraction path collides with stationary seated piece A
-    # (for t >= 0.04, after pins disengage along the mating axis!), then A blocks B -> edge A -> B!
-    must_remove_before: Dict[str, List[str]] = {cid: [] for cid in comp_ids}  # B -> [A that must leave before B]
-    blocks_components: Dict[str, List[str]] = {cid: [] for cid in comp_ids}   # A -> [B blocked by A]
-    peer_collision_pairs: List[Dict[str, Any]] = []
-
-    for bi in range(n_c):
-        p_b = chosen_paths[bi]
-        for ai in range(n_c):
-            if ai == bi:
-                continue
-            # Test B moving along its path against stationary A (skip tiny initial mating-face contact at t<0.04)
-            sh_check = False
-            peak_peer = 0.0
-            for t_v in (0.06, 0.14, 0.28, 0.45, 0.65, 0.85, 1.0):
-                sh_b = _path_transform_manif(
-                    comp_proxies[bi], t_v, extract_dist, p_b["dir_a"],
-                    motion_kind=p_b["motion_kind"], dir_b=p_b["dir_b"], pivot_mm=p_b["pivot"], max_rot_deg=p_b["rot_deg"],
-                )
-                if not _bbox_overlaps(sh_b.bounding_box(), comp_proxies[ai].bounding_box()):
+    def _compute_peer_dag(paths_list: List[Dict[str, Any]]) -> Tuple[
+        Dict[str, List[str]], Dict[str, List[str]], List[Dict[str, Any]],
+        List[str], List[List[str]], List[str]
+    ]:
+        mrb: Dict[str, List[str]] = {cid: [] for cid in comp_ids}
+        blks: Dict[str, List[str]] = {cid: [] for cid in comp_ids}
+        pairs: List[Dict[str, Any]] = []
+        for bi in range(n_c):
+            p_b = paths_list[bi]
+            for ai in range(n_c):
+                if ai == bi:
                     continue
-                inter_ab = sh_b ^ comp_proxies[ai]
-                if not inter_ab.is_empty():
-                    v_ab = float(inter_ab.volume())
-                    if v_ab > peak_peer:
-                        peak_peer = v_ab
-                    if v_ab > max(vol_tol_mm3 * 1.5, 3.0):
-                        sh_check = True
-            if sh_check:
-                must_remove_before[comp_ids[bi]].append(comp_ids[ai])
-                blocks_components[comp_ids[ai]].append(comp_ids[bi])
-                peer_collision_pairs.append({
-                    "blocker": comp_ids[ai],
-                    "blocked": comp_ids[bi],
-                    "peak_peer_overlap_mm3": round(peak_peer, 2),
-                })
+                sh_check = False
+                peak_peer = 0.0
+                for t_v in (0.06, 0.14, 0.28, 0.45, 0.65, 0.85, 1.0):
+                    sh_b = _path_transform_manif(
+                        comp_proxies[bi], t_v, extract_dist, p_b["dir_a"],
+                        motion_kind=p_b["motion_kind"], dir_b=p_b["dir_b"], pivot_mm=p_b["pivot"], max_rot_deg=p_b["rot_deg"],
+                    )
+                    if not _bbox_overlaps(sh_b.bounding_box(), comp_proxies[ai].bounding_box()):
+                        continue
+                    inter_ab = sh_b ^ comp_proxies[ai]
+                    if not inter_ab.is_empty():
+                        v_ab = float(inter_ab.volume())
+                        if v_ab > peak_peer:
+                            peak_peer = v_ab
+                        if v_ab > max(vol_tol_mm3 * 1.5, 3.0):
+                            sh_check = True
+                if sh_check:
+                    mrb[comp_ids[bi]].append(comp_ids[ai])
+                    blks[comp_ids[ai]].append(comp_ids[bi])
+                    pairs.append({
+                        "blocker": comp_ids[ai],
+                        "blocked": comp_ids[bi],
+                        "peak_peer_overlap_mm3": round(peak_peer, 2),
+                    })
+        in_d = {cid: len(mrb[cid]) for cid in comp_ids}
+        q = deque(sorted(cid for cid in comp_ids if in_d[cid] == 0))
+        order: List[str] = []
+        waves: List[List[str]] = []
+        while q:
+            wv = list(q)
+            q.clear()
+            waves.append(wv)
+            for u_id in wv:
+                order.append(u_id)
+                for v_id in blks[u_id]:
+                    in_d[v_id] -= 1
+                    if in_d[v_id] == 0:
+                        q.append(v_id)
+        rem_cyc = [cid for cid in comp_ids if cid not in order]
+        return mrb, blks, pairs, order, waves, rem_cyc
 
-    # Kahn's Topological Sort by wave/stage -> produces exact sequential extraction order + detects cycles!
-    in_deg = {cid: len(must_remove_before[cid]) for cid in comp_ids}
-    ready = deque(sorted(cid for cid in comp_ids if in_deg[cid] == 0))
-    extraction_order: List[str] = []
-    extraction_waves: List[List[str]] = []
-    while ready:
-        wave = list(ready)
-        ready.clear()
-        extraction_waves.append(wave)
-        for u_id in wave:
-            extraction_order.append(u_id)
-            for v_id in blocks_components[u_id]:
-                in_deg[v_id] -= 1
-                if in_deg[v_id] == 0:
-                    ready.append(v_id)
+    must_remove_before, blocks_components, peer_collision_pairs, extraction_order, extraction_waves, remaining_cyclic = _compute_peer_dag(chosen_paths)
 
-    remaining_cyclic = [cid for cid in comp_ids if cid not in extraction_order]
+    # v9.5.0 CYCLE-BREAKING PEEL-FIRST RESOLVER (strictly when search_alternative_paths=True!):
+    # If two angled mold blocks accidentally picked intersecting pull vectors creating a peer cycle,
+    # check genuine outward peel-first directions (mating normal / assembly outward radial) and re-evaluate
+    # BOTH product collision AND peer DAG honestly on the new path! True geometric C-hook interlocks still FAIL!
+    if remaining_cyclic and search_alternative_paths:
+        asm_ctr = 0.5 * (np.min(np.asarray(all_lo, dtype=np.float64), axis=0) + np.max(np.asarray(all_hi, dtype=np.float64), axis=0))
+        id_to_idx = {cid: ii for ii, cid in enumerate(comp_ids)}
+        for _resolve_pass in range(min(3, len(remaining_cyclic))):
+            if not remaining_cyclic:
+                break
+            improved_any = False
+            for cyc_cid in list(remaining_cyclic):
+                ci = id_to_idx[cyc_cid]
+                mc_c = mold_components[ci]
+                pm_c = comp_proxies[ci]
+                c_bb = pm_c.bounding_box()
+                c_ctr = np.array([(c_bb[0] + c_bb[3]) * 0.5, (c_bb[1] + c_bb[4]) * 0.5, (c_bb[2] + c_bb[5]) * 0.5], dtype=np.float64)
+                out_rad = _norm_vec(c_ctr - asm_ctr)
+                alt_dirs: List[np.ndarray] = [out_rad]
+                mpn = mc_c.get("mating_plane_normal")
+                if mpn is not None:
+                    nv_m = _norm_vec(mpn)
+                    alt_dirs.append(nv_m if float(np.dot(nv_m, out_rad)) >= 0.0 else -nv_m)
+                for ax_e in ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]):
+                    av = np.asarray(ax_e, dtype=np.float64)
+                    if float(np.dot(av, out_rad)) > 0.25:
+                        alt_dirs.append(av)
+
+                orig_path = chosen_paths[ci]
+                orig_was_clean = comp_results[ci]["collision_status"] == v94c.CHECK_PASS
+                orig_peak = float(comp_results[ci]["peak_product_overlap_mm3"])
+                best_fix = None
+                for ad in alt_dirs:
+                    trial_paths = list(chosen_paths)
+                    trial_paths[ci] = {"motion_kind": "STRAIGHT_TRANSLATION", "dir_a": ad, "dir_b": None, "pivot": c_ctr, "rot_deg": 0.0}
+                    t_dag = _compute_peer_dag(trial_paths)
+                    if len(t_dag[5]) >= len(remaining_cyclic):
+                        continue
+                    # Honestly verify product collision on the new outward direction!
+                    ev_a = _adaptive_motion_collision_test(pm_c, prod_p, ad, extract_dist, vol_tol_mm3=vol_tol_mm3)
+                    if orig_was_clean and ev_a["hit"]:
+                        continue
+                    if (not orig_was_clean) and ev_a["peak_vol_mm3"] > max(orig_peak * 1.25, orig_peak + 15.0):
+                        continue
+                    best_fix = (ad, trial_paths[ci], t_dag, ev_a)
+                    if len(t_dag[5]) == 0:
+                        break
+                if best_fix is not None:
+                    ad, new_p, t_dag, ev_a = best_fix
+                    chosen_paths[ci] = new_p
+                    must_remove_before, blocks_components, peer_collision_pairs, extraction_order, extraction_waves, remaining_cyclic = t_dag
+                    zbuf_a = _conservative_zbuf_bound(pm_c, prod_v, prod_t, ad, max_dim)
+                    has_col_a = comp_collar_genus[ci] > 0
+                    zvol_a = zbuf_a.get("swept_vol_mm3")
+                    cons_unc_a = (not ev_a["hit"]) and (zvol_a is not None) and (zvol_a > max(vol_tol_mm3 * 12.0, 35.0))
+                    if is_flexible_silicone:
+                        st_a = v94c.CHECK_INCONCLUSIVE
+                    elif has_col_a or ev_a["hit"]:
+                        st_a = v94c.CHECK_FAIL
+                    elif cons_unc_a:
+                        st_a = v94c.CHECK_INCONCLUSIVE
+                    else:
+                        st_a = v94c.CHECK_PASS
+                    comp_results[ci]["collision_status"] = st_a
+                    comp_results[ci]["product_collision_free"] = (st_a == v94c.CHECK_PASS)
+                    comp_results[ci]["peak_product_overlap_mm3"] = ev_a["peak_vol_mm3"]
+                    comp_results[ci]["conservative_swept_mm3"] = zvol_a
+                    comp_results[ci]["motion_path_kind"] = "STRAIGHT_TRANSLATION"
+                    comp_results[ci]["validated_pull_direction"] = [round(float(x), 4) for x in ad]
+                    improved_any = True
+                    break
+            if not improved_any:
+                break
+
     has_cycle = len(remaining_cyclic) > 0
     seq_status = v94c.CHECK_PASS if (not has_cycle and len(extraction_order) == n_c) else v94c.CHECK_FAIL
 

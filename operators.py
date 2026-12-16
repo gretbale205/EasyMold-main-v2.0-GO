@@ -3652,6 +3652,70 @@ class EASYMOLD_OT_v9_auto_pipeline(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class EASYMOLD_OT_v95_kit_production(bpy.types.Operator):
+    bl_idname = "object.easymold_v95_kit_production"
+    bl_label = "v9.5 Kit-Split & Siluet Kalıp Üret (16-Kapı)"
+    bl_description = "İşlem A (Sıfır-Regresyon & Mikro-Adasız Ürün Bölme) → İşlem B (Siluet Eğrisel / Çoklu-Ofset Kalıp, 16-Kapı Doğrulama & Sahneye Aktarım)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import v941_kit_production_engine as v95k
+        props = getattr(context.scene, "easymold_props", None)
+        wm = context.window_manager
+        source = auto_mold_orchestrator.resolve_real_source(context)
+        if source is None:
+            self.report({'WARNING'}, "Önce sahneden bir 3B model seçin.")
+            return {'CANCELLED'}
+
+        wm.easymold_cancel_requested = False
+        wm.easymold_running = True
+        wm.easymold_progress = 0.15
+        wm.easymold_status = "EasyMold v9.5 Kit-Split & Siluet Kalıp çalışıyor..."
+        try:
+            preset = str(getattr(props, "v94_printer_preset", "FDM_04") if props else "FDM_04")
+            max_rep = int(getattr(props, "v94_max_repair_iterations", 2) if props else 2)
+            en_sil = bool(getattr(props, "v95_enable_silhouette_parting", True) if props else True)
+            allow_rep = bool(getattr(props, "v95_allow_user_approved_repair", False) if props else False)
+            res = v95k.run_v941_kit_production_pipeline(
+                source,
+                props=props,
+                printer_profile=preset,
+                cast_material="EPOXY",
+                max_product_parts=4,
+                max_mold_pieces_per_subpart=4,
+                max_repair_iterations=max_rep,
+                enable_silhouette_parting=en_sil,
+                allow_user_approved_repair=allow_rep,
+                materialize_in_scene=True,
+                context=context,
+            )
+        finally:
+            wm.easymold_running = False
+            wm.easymold_progress = 0.0
+            wm.easymold_status = ""
+
+        ks = res.get("kit_summary") or {}
+        if res.get("blocked_by_source_gate"):
+            msg = (
+                f"P0 Kaynak Engeli ({ks.get('kit_readiness', 'BLOCKED')}): Kritik topoloji hasarı. "
+                "Güvenli onarım kopyasıyla devam etmek için 'Onaylı Güvenli Onarım (P0)' kutusunu işaretleyin."
+            )
+            context.scene["easymold_v95_kit_json"] = json.dumps({"summary": msg, "kit_summary": ks}, ensure_ascii=False)
+            self.report({'WARNING'}, msg)
+            return {'FINISHED'}
+
+        msg = (
+            f"v9.5 Kit Kalıp: {ks.get('product_part_count', 0)} ürün -> {ks.get('total_mold_components', 0)} kalıp "
+            f"(Serbest: {ks.get('total_collision_free_components', 0)}/{ks.get('total_mold_components', 0)}, "
+            f"Kilit ↓%{ks.get('product_lock_reduction_pct', 0):.1f}, Kapı: {ks.get('kit_checks_passed', 0)}/16, "
+            f"Durum: {ks.get('kit_readiness', '')})"
+        )
+        context.scene["easymold_v95_kit_json"] = json.dumps({"summary": msg, "kit_summary": ks}, ensure_ascii=False)
+        level = 'INFO' if ks.get("kit_production_ready") else 'WARNING'
+        self.report({level}, msg)
+        return {'FINISHED'}
+
+
 class EASYMOLD_OT_v9_diagnose_failures(bpy.types.Operator):
     bl_idname = "object.easymold_v9_diagnose_failures"
     bl_label = "Hata Taksonomisi Teşhisi (v9)"
@@ -4107,6 +4171,7 @@ classes = (
     EASYMOLD_OT_merge_micro_pieces,
     EASYMOLD_OT_v9_run_analysis,
     EASYMOLD_OT_v9_auto_pipeline,
+    EASYMOLD_OT_v95_kit_production,
     EASYMOLD_OT_v9_diagnose_failures,
     EASYMOLD_OT_v9_export_dataset,
     EASYMOLD_OT_v9_log_physical_defect,

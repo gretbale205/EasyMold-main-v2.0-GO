@@ -139,14 +139,16 @@ def run_localized_mold_repair_v94(
         snapshot_comps = list(current_comps)
         snapshot_sim = current_sim
         cur_fail_cnt = len(failed_now)
-        cur_peak_sum = sum(float(r.get("peak_product_overlap_mm3", 0.0)) for r in (current_sim.get("component_results") or []))
         cur_pass_set = {
             r["component_id"] for r in (current_sim.get("component_results") or [])
             if r.get("collision_status") == v94c.CHECK_PASS
         }
+        cur_pass_cnt = len(cur_pass_set)
+        cur_cyc_cnt = len(current_sim.get("circular_dependency_components") or [])
+        cur_peak_sum = sum(float(r.get("peak_product_overlap_mm3", 0.0)) for r in (current_sim.get("component_results") or []))
 
         best_cand = None
-        best_score_key = (cur_fail_cnt, cur_peak_sum)
+        best_score_key = (cur_fail_cnt, -cur_pass_cnt, cur_peak_sum)
 
         # Split lightweight screening proxy first, then only split full-res `tgt_m` if candidate ACTUALLY improves!
         tgt_screen_m = tgt_comp.get("_proxy_manif") or v94d._proxy_manif(tgt_m, tri_limit=10000, tol_mm=0.35)
@@ -169,10 +171,12 @@ def run_localized_mold_repair_v94(
             except Exception:
                 gp, gn = 0, 0
 
-            # Test BOTH pure normal separation (±n_cand — classic collar/core opening!) AND angled (±n_cand + base_pd)
+            # v9.5.0: Pin-safe parallel & diverging peel FIRST, then angled & pure-normal collar-opening!
             pull_variants = [
+                (base_pd, base_pd, "PAR_BASE"),
+                (_norm_v(base_pd * 0.82 + n_cand * 0.57), _norm_v(base_pd * 0.82 - n_cand * 0.57), "DIVERGE"),
+                (_norm_v(base_pd * 0.50 + n_cand * 0.866), _norm_v(base_pd * 0.50 - n_cand * 0.866), "ANGLED"),
                 (n_cand, -n_cand, "PURE_NORM"),
-                (_norm_v(base_pd * 0.45 + n_cand * 0.89), _norm_v(base_pd * 0.45 - n_cand * 0.89), "ANGLED"),
             ]
             for pd_p, pd_n, p_tag in pull_variants:
                 if (time.perf_counter() - t0) >= float(time_budget_s):
@@ -208,14 +212,22 @@ def run_localized_mold_repair_v94(
                 # Regression protection: EVERY previously passing untouched component MUST remain PASS!
                 cand_res_map = {r["component_id"]: r["collision_status"] for r in (cand_sim.get("component_results") or [])}
                 regressed_clean = [cid for cid in cur_pass_set if cand_res_map.get(cid) != v94c.CHECK_PASS]
-                if regressed_clean or cand_sim.get("extraction_sequence_status") != v94c.CHECK_PASS:
+                c_cyc_cnt = len(cand_sim.get("circular_dependency_components") or [])
+                seq_regressed = (cur_cyc_cnt == 0 and c_cyc_cnt > 0) or (c_cyc_cnt > cur_cyc_cnt)
+                if regressed_clean or seq_regressed:
                     continue
 
                 c_fail_cnt = len(cand_sim.get("failed_components") or [])
+                c_pass_cnt = int(cand_sim.get("collision_free_components", 0))
                 c_peak_sum = sum(float(r.get("peak_product_overlap_mm3", 0.0)) for r in (cand_sim.get("component_results") or []))
-                improved = (c_fail_cnt < cur_fail_cnt) or (c_peak_sum < cur_peak_sum * 0.85 and c_fail_cnt <= cur_fail_cnt)
-                if improved and (c_fail_cnt, c_peak_sum) < best_score_key:
-                    best_score_key = (c_fail_cnt, c_peak_sum)
+                improved = (
+                    (c_fail_cnt < cur_fail_cnt)
+                    or (c_pass_cnt > cur_pass_cnt and c_fail_cnt <= cur_fail_cnt)
+                    or (c_peak_sum < cur_peak_sum * 0.88 and c_fail_cnt <= cur_fail_cnt)
+                )
+                cand_key = (c_fail_cnt, -c_pass_cnt, c_peak_sum)
+                if improved and cand_key < best_score_key:
+                    best_score_key = cand_key
                     best_cand = (cand_comps, cand_sim, f"{n_tag}_{p_tag}", cut_org.tolist(), n_cand.tolist(), c_fail_cnt, c_peak_sum, off, pd_p, pd_n)
                     if c_fail_cnt == 0:
                         break

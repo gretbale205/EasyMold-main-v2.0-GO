@@ -182,12 +182,18 @@ class VIEW3D_PT_easymold_ssskolay(bpy.types.Panel):
 
     def _draw_v9_lab_drawer(self, layout, props):
         lbox = layout.box()
-        lbox.label(text="v9.4 Mühendislik & 16-Kapı Ayarları", icon='PREFERENCES')
+        lbox.label(text="v9.5 Siluet, Kit-Split & 16-Kapı Motoru", icon='PREFERENCES')
         lbox.prop(props, "v94_printer_preset", text="Süreç")
         r94 = lbox.row(align=True)
         r94.prop(props, "v94_enable_oblique_cuts", text="Eğik Kesim")
-        r94.prop(props, "v94_enforce_stl_roundtrip", text="STL Round-Trip")
+        r94.prop(props, "v95_enable_silhouette_parting", text="Siluet Yüzey")
+        r95 = lbox.row(align=True)
+        r95.prop(props, "v94_enforce_stl_roundtrip", text="STL Round-Trip")
+        r95.prop(props, "v95_allow_user_approved_repair", text="Onaylı Onarım")
         lbox.prop(props, "v94_max_repair_iterations", text="Yerel Onarım Turu")
+        r_k95 = lbox.row()
+        r_k95.scale_y = 1.35
+        r_k95.operator("object.easymold_v95_kit_production", text="v9.5 Kit-Split & Siluet Kalıp (16-Kapı)", icon='MOD_BOOLEAN')
         lbox.separator()
         r_la = lbox.row(align=True)
         r_la.operator("object.easymold_v9_run_analysis", text="14-Aşama Analiz", icon='VIEWZOOM')

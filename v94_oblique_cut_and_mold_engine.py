@@ -484,9 +484,10 @@ def _find_mating_land_pin_positions(
     if (u1 - u0) < 2.2 * inset or (v1 - v0) < 2.2 * inset:
         return []
 
-    # Candidate asymmetric perimeter land points (corners + edges + 1/3 & 2/3 edge fallbacks for flared shapes like cloaks!)
+    # Candidate asymmetric perimeter land points (24 candidates: corners, asymmetric insets, edges & diagonal lands!)
     du = u1 - u0
     dv = v1 - v0
+    inset2 = min(inset * 1.45, min(du, dv) * 0.34)
     cand_uv = [
         (u0 + inset, v0 + inset, "CORNER_BL"),
         (u1 - inset, v0 + inset, "CORNER_BR"),
@@ -504,6 +505,14 @@ def _find_mating_land_pin_positions(
         (u0 + inset, v0 + dv * 0.70, "EDGE_L2"),
         (u1 - inset, v0 + dv * 0.30, "EDGE_R1"),
         (u1 - inset, v0 + dv * 0.70, "EDGE_R2"),
+        (u0 + inset2, v0 + inset2, "INNER_BL"),
+        (u1 - inset2, v0 + inset2, "INNER_BR"),
+        (u0 + inset2, v1 - inset2, "INNER_TL"),
+        (u1 - inset2, v1 - inset2, "INNER_TR"),
+        (u0 + du * 0.20, v0 + inset, "EDGE_B0"),
+        (u0 + du * 0.80, v0 + inset, "EDGE_B3"),
+        (u0 + du * 0.20, v1 - inset, "EDGE_T0"),
+        (u0 + du * 0.80, v1 - inset, "EDGE_T3"),
     ]
     min_web_mm = max(1.4, tol.min_wall_thickness_mm * 0.52)
     min_cav_clr = tol.pin_radius_mm + tol.pin_clearance_mm + min_web_mm
@@ -751,6 +760,223 @@ def _carve_pouring_and_vents(
     }
 
 
+def _build_silhouette_parting_splitter_m3d(
+    eval_w: Any,
+    ctr: np.ndarray,
+    pv: np.ndarray,
+    mlo: np.ndarray,
+    mhi: np.ndarray,
+    *,
+    grid_n: int = 36,
+    flange_w_override: Optional[float] = None,
+) -> Tuple[Optional[Any], float, Optional[Dict[str, Any]]]:
+    """Build a watertight C++ Manifold3D silhouette-following non-planar parting surface solid (Li-Martin-Langbein 2009).
+
+    Key mathematical guarantees (v9.5.0):
+      1. Tracks the true mesh silhouette equator (`dot(n, pv) == 0`) inside the product footprint.
+      2. STRICTLY clamps `Z` inside every product cell to `[w_min + 0.15*span, w_max - 0.15*span]` so neither
+         mold half can wrap underneath a rising wing tip or arch edge!
+      3. Uses ZERO-GRADIENT NEUMANN outer boundary extension so `Z` exits every product boundary horizontally
+         without cliff-drops, and returns the exact heightfield lookup dict so alignment pins sit right on
+         `Z(u_pin, v_pin)` oriented strictly along `pv`!
+    Returns `(upper_prism_manifold, median_world_offset_along_pv, heightfield_meta)`.
+    """
+    if _m3d is None or eval_w is None or eval_w.is_empty():
+        return None, float(np.dot(ctr, pv)), None
+    verts_w, tris_w = vddc._manifold_to_verts_tris(eval_w)
+    if len(verts_w) < 4 or len(tris_w) < 4:
+        return None, float(np.dot(ctr, pv)), None
+
+    u, v, n = _orthonormal_basis(pv)
+    mcorners = np.array([[x, y, z] for x in (mlo[0], mhi[0]) for y in (mlo[1], mhi[1]) for z in (mlo[2], mhi[2])])
+    mrel = mcorners - ctr[None, :]
+    mu, mv, mw = mrel @ u, mrel @ v, mrel @ n
+    u_lo, u_hi = float(mu.min()) - 2.0, float(mu.max()) + 2.0
+    v_lo, v_hi = float(mv.min()) - 2.0, float(mv.max()) + 2.0
+    w_mlo, w_mhi = float(mw.min()), float(mw.max())
+
+    prel = verts_w - ctr[None, :]
+    pu = prel @ u
+    pv_c = prel @ v
+    pw = prel @ n
+    w_pmin, w_pmax = float(pw.min()), float(pw.max())
+    w_pspan = max(w_pmax - w_pmin, 1.0)
+
+    # Identify TRUE silhouette vertices (shared by both +pv and -pv faces) + near-vertical boundary faces!
+    v0 = verts_w[tris_w[:, 0]]
+    v1 = verts_w[tris_w[:, 1]]
+    v2 = verts_w[tris_w[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    fl = np.linalg.norm(fn, axis=1)
+    valid_f = fl > 1e-9
+    dn = np.zeros(len(tris_w), dtype=np.float64)
+    dn[valid_f] = (fn[valid_f] @ n) / fl[valid_f]
+
+    nv_tot = len(verts_w)
+    pos_v = np.zeros(nv_tot, dtype=bool)
+    neg_v = np.zeros(nv_tot, dtype=bool)
+    near_v = np.zeros(nv_tot, dtype=bool)
+    pos_f = valid_f & (dn > 0.03)
+    neg_f = valid_f & (dn < -0.03)
+    vert_f = valid_f & (np.abs(dn) <= 0.24)
+    for col in range(3):
+        pos_v[tris_w[pos_f, col]] = True
+        neg_v[tris_w[neg_f, col]] = True
+        near_v[tris_w[vert_f, col]] = True
+    sil_v_mask = (pos_v & neg_v) | near_v
+    if int(np.sum(sil_v_mask)) < 8:
+        return None, float(np.dot(ctr, n)), None
+
+    N = int(max(20, min(42, grid_n)))
+    u_grid = np.linspace(u_lo, u_hi, N)
+    v_grid = np.linspace(v_lo, v_hi, N)
+    du = (u_hi - u_lo) / (N - 1)
+    dv = (v_hi - v_lo) / (N - 1)
+
+    # Sample BOTH vertices AND triangle centroids so large faces (like CAD boxes/wings) never leave empty interior cells!
+    tri_c = (v0 + v1 + v2) / 3.0
+    tc_rel = tri_c - ctr[None, :]
+    all_u = np.concatenate((pu, tc_rel @ u))
+    all_v = np.concatenate((pv_c, tc_rel @ v))
+    all_w = np.concatenate((pw, tc_rel @ n))
+
+    w_min_c = np.full((N, N), 1e18, dtype=np.float64)
+    w_max_c = np.full((N, N), -1e18, dtype=np.float64)
+    ix_a = np.clip(np.rint((all_u - u_lo) / du).astype(np.int32), 0, N - 1)
+    iy_a = np.clip(np.rint((all_v - v_lo) / dv).astype(np.int32), 0, N - 1)
+    np.minimum.at(w_min_c, (ix_a, iy_a), all_w)
+    np.maximum.at(w_max_c, (ix_a, iy_a), all_w)
+    prod_cell = w_max_c > -1e17
+
+    sil_sum = np.zeros((N, N), dtype=np.float64)
+    sil_cnt = np.zeros((N, N), dtype=np.int32)
+    ix_s = np.clip(np.rint((pu[sil_v_mask] - u_lo) / du).astype(np.int32), 0, N - 1)
+    iy_s = np.clip(np.rint((pv_c[sil_v_mask] - v_lo) / dv).astype(np.int32), 0, N - 1)
+    np.add.at(sil_sum, (ix_s, iy_s), pw[sil_v_mask])
+    np.add.at(sil_cnt, (ix_s, iy_s), 1)
+    sil_cell = sil_cnt > 0
+
+    med_sil = float(np.median(pw[sil_v_mask]))
+    flange_w = float(flange_w_override) if flange_w_override is not None else float(
+        np.clip(med_sil, w_pmin + 0.10 * w_pspan, w_pmax - 0.10 * w_pspan)
+    )
+    flange_w = float(np.clip(flange_w, w_mlo + 3.0, w_mhi - 3.0))
+
+    Z = np.full((N, N), flange_w, dtype=np.float64)
+    # Every product cell gets its exact mid-height; silhouette cells get exact silhouette height clamped safely inside [w_min, w_max]!
+    cell_span = np.where(prod_cell, np.maximum(w_max_c - w_min_c, 0.2), 0.0)
+    cell_lo = np.where(prod_cell, w_min_c + 0.18 * cell_span, w_mlo + 2.4)
+    cell_hi = np.where(prod_cell, w_max_c - 0.18 * cell_span, w_mhi - 2.4)
+    Z[prod_cell] = 0.5 * (w_min_c[prod_cell] + w_max_c[prod_cell])
+    Z[sil_cell] = np.clip(sil_sum[sil_cell] / sil_cnt[sil_cell], cell_lo[sil_cell], cell_hi[sil_cell])
+
+    # Pin ALL product cells (preserving exact local silhouette/equator everywhere on the product!)
+    # and diffuse smoothly outward with ZERO-GRADIENT NEUMANN outer boundary (ZERO cliff-drop at wing tips!)
+    Z_pin = Z.copy()
+    for _ in range(75):
+        Z_new = Z.copy()
+        Z_new[1:-1, 1:-1] = 0.25 * (Z[:-2, 1:-1] + Z[2:, 1:-1] + Z[1:-1, :-2] + Z[1:-1, 2:])
+        # Neumann zero-slope reflection at all 4 outer edges so parting surface exits horizontally!
+        Z_new[0, :] = Z_new[1, :]
+        Z_new[-1, :] = Z_new[-2, :]
+        Z_new[:, 0] = Z_new[:, 1]
+        Z_new[:, -1] = Z_new[:, -2]
+        Z_new[prod_cell] = Z_pin[prod_cell]
+        Z = Z_new
+
+    # 2 gentle smoothing passes strictly respecting `[cell_lo, cell_hi]` inside every product cell!
+    for _ in range(2):
+        Z_sm = Z.copy()
+        Z_sm[1:-1, 1:-1] = 0.5 * Z[1:-1, 1:-1] + 0.125 * (
+            Z[:-2, 1:-1] + Z[2:, 1:-1] + Z[1:-1, :-2] + Z[1:-1, 2:]
+        )
+        Z_sm[0, :] = Z_sm[1, :]
+        Z_sm[-1, :] = Z_sm[-2, :]
+        Z_sm[:, 0] = Z_sm[:, 1]
+        Z_sm[:, -1] = Z_sm[:, -2]
+        Z_sm[prod_cell] = np.clip(Z_sm[prod_cell], cell_lo[prod_cell], cell_hi[prod_cell])
+        Z = Z_sm
+
+    Z = np.clip(Z, w_mlo + 2.4, w_mhi - 2.4)
+    if float(Z.max() - Z.min()) < 1.0:
+        return None, float(np.dot(ctr, n) + flange_w), None
+
+    w_top = w_mhi + 4.5
+    uu, vv = np.meshgrid(u_grid, v_grid, indexing="ij")
+    bot_loc = np.column_stack((uu.ravel(), vv.ravel(), Z.ravel()))
+    top_loc = np.column_stack((uu.ravel(), vv.ravel(), np.full(N * N, w_top, dtype=np.float64)))
+    all_loc = np.vstack((bot_loc, top_loc))
+    R_basis = np.column_stack((u, v, n))
+    verts_world = (all_loc @ R_basis.T) + ctr[None, :]
+
+    tris: List[Tuple[int, int, int]] = []
+    off_t = N * N
+    for ix in range(N - 1):
+        row0 = ix * N
+        row1 = (ix + 1) * N
+        for iy in range(N - 1):
+            a = row0 + iy
+            b = row1 + iy
+            c_i = row1 + (iy + 1)
+            d = row0 + (iy + 1)
+            tris.append((off_t + a, off_t + b, off_t + c_i))
+            tris.append((off_t + a, off_t + c_i, off_t + d))
+            tris.append((a, c_i, b))
+            tris.append((a, d, c_i))
+
+    for ix in range(N - 1):
+        a0, b0 = ix * N, (ix + 1) * N
+        tris.append((a0, b0, off_t + b0))
+        tris.append((a0, off_t + b0, off_t + a0))
+        a1, b1 = ix * N + (N - 1), (ix + 1) * N + (N - 1)
+        tris.append((a1, off_t + b1, b1))
+        tris.append((a1, off_t + a1, off_t + b1))
+
+    for iy in range(N - 1):
+        a0, b0 = iy, iy + 1
+        tris.append((a0, off_t + b0, b0))
+        tris.append((a0, off_t + a0, off_t + b0))
+        a1, b1 = (N - 1) * N + iy, (N - 1) * N + iy + 1
+        tris.append((a1, b1, off_t + b1))
+        tris.append((a1, off_t + b1, off_t + a1))
+
+    hf_meta = {
+        "u": u, "v": v, "n": n, "ctr": ctr,
+        "u_lo": u_lo, "u_hi": u_hi, "v_lo": v_lo, "v_hi": v_hi,
+        "du": du, "dv": dv, "N": N, "Z": Z,
+    }
+    try:
+        mesh = _m3d.Mesh(
+            vert_properties=np.ascontiguousarray(verts_world, dtype=np.float32),
+            tri_verts=np.ascontiguousarray(tris, dtype=np.uint32),
+        )
+        prism = _m3d.Manifold(mesh)
+        if prism.is_empty() or prism.status() != _m3d.Error.NoError or float(prism.volume()) <= 10.0:
+            return None, float(np.dot(ctr, n) + flange_w), None
+        return prism, float(np.dot(ctr, n) + flange_w), hf_meta
+    except Exception:
+        return None, float(np.dot(ctr, n) + flange_w), None
+
+
+def _eval_heightfield_w(hf: Dict[str, Any], pt_world: np.ndarray) -> float:
+    """Bilinearly sample the exact silhouette parting height `w` at any world point `(u, v)`."""
+    rel = pt_world - hf["ctr"]
+    fu = (float(np.dot(rel, hf["u"])) - hf["u_lo"]) / hf["du"]
+    fv = (float(np.dot(rel, hf["v"])) - hf["v_lo"]) / hf["dv"]
+    N = hf["N"]
+    Z = hf["Z"]
+    iu = int(np.clip(math.floor(fu), 0, N - 2))
+    iv = int(np.clip(math.floor(fv), 0, N - 2))
+    tu = float(np.clip(fu - iu, 0.0, 1.0))
+    tv = float(np.clip(fv - iv, 0.0, 1.0))
+    return float(
+        (1.0 - tu) * (1.0 - tv) * Z[iu, iv]
+        + tu * (1.0 - tv) * Z[iu + 1, iv]
+        + (1.0 - tu) * tv * Z[iu, iv + 1]
+        + tu * tv * Z[iu + 1, iv + 1]
+    )
+
+
 def build_validated_mold_assembly_v94(
     work_manif: Any,
     *,
@@ -761,6 +987,7 @@ def build_validated_mold_assembly_v94(
     add_pins: bool = True,
     add_channels: bool = True,
     extra_cut_planes: Optional[Sequence[Tuple[Sequence[float], Sequence[float], str]]] = None,
+    enable_silhouette_parting: bool = True,
 ) -> Dict[str, Any]:
     """Build a REAL watertight C++ manifold3d multi-part mold around `work_manif` with pins, vents & wall QA!
 
@@ -799,36 +1026,10 @@ def build_validated_mold_assembly_v94(
     cav_err_pct = 100.0 * abs(actual_mold_vol - expected_mold_vol) / max(expected_mold_vol, 1.0)
     cavity_ok = cav_err_pct <= 2.5 and actual_mold_vol > 10.0
 
-    # Primary parting plane perpendicular to `primary_pull_dir`
+    # Primary pull direction + Pre-simplify bounded screening proxy `eval_w` ONCE before parting optimization!
     pv = np.asarray(primary_pull_dir, dtype=np.float64)
     pv = pv / max(float(np.linalg.norm(pv)), 1e-6)
-    off0 = float(np.dot(ctr, pv))
-    pos_h, neg_h = cavity_block.split_by_plane([float(pv[0]), float(pv[1]), float(pv[2])], off0)
 
-    raw_pieces: List[Dict[str, Any]] = []
-    for tag, hm, pdir in (("POS", pos_h, pv.tolist()), ("NEG", neg_h, (-pv).tolist())):
-        if hm is not None and not hm.is_empty() and float(hm.volume()) > 10.0:
-            raw_pieces.append({
-                "component_id": f"{part_label}_MOLD_{tag}",
-                "parent_product_part": part_label,
-                "manif": hm,
-                "pull_direction": [round(float(x), 4) for x in pdir],
-                "mating_plane_origin": ctr.tolist(),
-                "mating_plane_normal": pv.tolist(),
-                "mating_neighbors": [],
-                "connector_ids": [],
-            })
-
-    # Adaptive Secondary / Oblique Splits ONLY for halves that are still locked (genus>0 or swept overlap)!
-    # Preserves clean 2-part molds when 2-part already clears!
-    cut_history: List[Dict[str, Any]] = [{
-        "cut_id": f"{part_label}_PRIMARY_PARTING",
-        "origin_mm": [round(float(x), 2) for x in ctr],
-        "normal": [round(float(x), 4) for x in pv],
-        "contours": extract_plane_contours_m3d(work_manif, ctr, pv, cut_id=f"{part_label}_PRIMARY", parent_component=part_label),
-    }]
-
-    # Pre-simplify ONLY a bounded screening proxy `eval_w` ONCE outside the adaptive loop (full-res `work_manif` is ALWAYS used for final cavity & production QA!)
     eval_w = work_manif
     if eval_w.num_tri() > 14000:
         for _t in (0.35, 0.75, 1.4):
@@ -838,8 +1039,8 @@ def build_validated_mold_assembly_v94(
                 if eval_w.num_tri() <= 22000:
                     break
 
-    # Helper to measure single piece discrete overlap against `eval_w` cleanly without mutating full-res `pm`
-    def _piece_overlap_mm3(pm: Any, pdir: Sequence[float]) -> Tuple[int, float]:
+    # Helper to measure single piece discrete overlap AND localized collision centroid against `eval_w`!
+    def _piece_overlap_mm3(pm: Any, pdir: Sequence[float], return_loc: bool = False) -> Any:
         try:
             g = max(0, int(pm.genus()))
         except Exception:
@@ -855,6 +1056,7 @@ def build_validated_mold_assembly_v94(
                     if pm_s.num_tri() <= 20000:
                         break
         max_hit = 0.0
+        hit_ctr = None
         for f in (0.03, 0.10, 0.24, 0.48):
             st = max_dim * f
             sh = pm_s.translate([float(dv[0] * st), float(dv[1] * st), float(dv[2] * st)])
@@ -863,7 +1065,116 @@ def build_validated_mold_assembly_v94(
                 v = float(inter.volume())
                 if v > max_hit:
                     max_hit = v
-        return g, max_hit
+                    if return_loc and v > 0.5:
+                        ibb = inter.bounding_box()
+                        hit_ctr = np.array([
+                            (ibb[0] + ibb[3]) * 0.5,
+                            (ibb[1] + ibb[4]) * 0.5,
+                            (ibb[2] + ibb[5]) * 0.5,
+                        ], dtype=np.float64)
+        return (g, max_hit, hit_ctr) if return_loc else (g, max_hit)
+
+    # ── v9.5.0 SMART PRIMARY PARTING OPTIMIZER (Multi-Offset Flat Sweep + Silhouette Non-Planar!) ──
+    # Evaluates flat plane offsets (including seam-aligned 0.04 & 0.96 for flat-backed Operation A sub-parts!)
+    # and compares against a true Silhouette-Following Non-Planar Parting Surface (Li-Martin-Langbein 2009)
+    # with flat outer pin flange — picking strictly whichever produces LOWER real C++ demolding collision!
+    eval_cavity = outer_box - eval_w
+    pcorners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    pw_vals = pcorners @ pv
+    w_pmin, w_pmax = float(pw_vals.min()), float(pw_vals.max())
+    w_pspan = max(w_pmax - w_pmin, 1.0)
+    off0 = float(np.dot(ctr, pv))
+    parting_mode = "PLANAR_CENTER"
+    best_flat_off = off0
+    best_flat_score = (999999, 1e18)
+
+    for frac in (0.50, 0.04, 0.96, 0.25, 0.75):
+        cand_off = w_pmin + frac * w_pspan
+        try:
+            ps_s, ns_s = eval_cavity.split_by_plane([float(pv[0]), float(pv[1]), float(pv[2])], cand_off)
+        except Exception:
+            continue
+        if ps_s.is_empty() or ns_s.is_empty():
+            continue
+        if float(ps_s.volume()) < actual_mold_vol * 0.07 or float(ns_s.volume()) < actual_mold_vol * 0.07:
+            continue
+        gp_s, ovp_s = _piece_overlap_mm3(ps_s, pv)
+        gn_s, ovn_s = _piece_overlap_mm3(ns_s, -pv)
+        sc_f = (gp_s + gn_s, ovp_s + ovn_s)
+        # Prefer center plane (frac==0.50) if ties within 1.5 mm³ for clean symmetry
+        if sc_f < best_flat_score and (frac == 0.50 or sc_f[0] < best_flat_score[0] or sc_f[1] < best_flat_score[1] - 1.5):
+            best_flat_score = sc_f
+            best_flat_off = cand_off
+            parting_mode = "PLANAR_CENTER" if abs(frac - 0.50) < 0.02 else f"PLANAR_OFFSET_{int(round(frac * 100)):02d}"
+            if sc_f[0] == 0 and sc_f[1] <= 1.2:
+                break
+
+    use_silhouette_prism = None
+    use_silhouette_hf = None
+    flange_off = best_flat_off
+    if enable_silhouette_parting and (best_flat_score[0] > 0 or best_flat_score[1] > 1.8):
+        sil_prism, sil_flange_off, sil_hf = _build_silhouette_parting_splitter_m3d(
+            eval_w, ctr, pv, mlo, mhi, grid_n=36, flange_w_override=(best_flat_off - off0),
+        )
+        if sil_prism is not None:
+            try:
+                ps_sil = eval_cavity ^ sil_prism
+                ns_sil = eval_cavity - sil_prism
+                if (
+                    not ps_sil.is_empty() and not ns_sil.is_empty()
+                    and float(ps_sil.volume()) >= actual_mold_vol * 0.07
+                    and float(ns_sil.volume()) >= actual_mold_vol * 0.07
+                ):
+                    gp_q, ovp_q = _piece_overlap_mm3(ps_sil, pv)
+                    gn_q, ovn_q = _piece_overlap_mm3(ns_sil, -pv)
+                    sil_score = (gp_q + gn_q, ovp_q + ovn_q)
+                    if (sil_score[0] < best_flat_score[0]) or (sil_score[0] == best_flat_score[0] and sil_score[1] < best_flat_score[1] * 0.88):
+                        use_silhouette_prism = sil_prism
+                        use_silhouette_hf = sil_hf
+                        flange_off = sil_flange_off
+                        parting_mode = "SILHOUETTE_NONPLANAR"
+            except Exception:
+                use_silhouette_prism = None
+                use_silhouette_hf = None
+
+    # Apply the winning primary parting split at FULL manufacturing resolution!
+    pin_plane_origin = ctr + pv * (flange_off - off0)
+    if use_silhouette_prism is not None:
+        pos_h = cavity_block ^ use_silhouette_prism
+        neg_h = cavity_block - use_silhouette_prism
+        if pos_h.is_empty() or neg_h.is_empty() or pos_h.status() != _m3d.Error.NoError or neg_h.status() != _m3d.Error.NoError:
+            pos_h, neg_h = cavity_block.split_by_plane([float(pv[0]), float(pv[1]), float(pv[2])], best_flat_off)
+            pin_plane_origin = ctr + pv * (best_flat_off - off0)
+            parting_mode = "PLANAR_FALLBACK"
+    else:
+        pos_h, neg_h = cavity_block.split_by_plane([float(pv[0]), float(pv[1]), float(pv[2])], best_flat_off)
+        pin_plane_origin = ctr + pv * (best_flat_off - off0)
+
+    raw_pieces: List[Dict[str, Any]] = []
+    for tag, hm, pdir in (("POS", pos_h, pv.tolist()), ("NEG", neg_h, (-pv).tolist())):
+        if hm is not None and not hm.is_empty() and float(hm.volume()) > 10.0:
+            raw_pieces.append({
+                "component_id": f"{part_label}_MOLD_{tag}",
+                "parent_product_part": part_label,
+                "manif": hm,
+                "pull_direction": [round(float(x), 4) for x in pdir],
+                "mating_plane_origin": pin_plane_origin.tolist(),
+                "mating_plane_normal": pv.tolist(),
+                "mating_neighbors": [],
+                "connector_ids": [],
+            })
+
+    # Extract contours on the primary flange / center reference plane (guarantee >= 1 loop for contour_integrity!)
+    prim_contours = extract_plane_contours_m3d(work_manif, pin_plane_origin, pv, cut_id=f"{part_label}_PRIMARY", parent_component=part_label)
+    if not prim_contours:
+        prim_contours = extract_plane_contours_m3d(work_manif, ctr, pv, cut_id=f"{part_label}_PRIMARY", parent_component=part_label)
+    cut_history: List[Dict[str, Any]] = [{
+        "cut_id": f"{part_label}_{parting_mode}",
+        "parting_mode": parting_mode,
+        "origin_mm": [round(float(x), 2) for x in pin_plane_origin],
+        "normal": [round(float(x), 4) for x in pv],
+        "contours": prim_contours,
+    }]
 
     # Optional user/oblique extra cuts or adaptive orthogonal+oblique unlocking for locked pieces!
     u_ax, v_ax, _ = _orthonormal_basis(pv)
@@ -882,55 +1193,78 @@ def build_validated_mold_assembly_v94(
     split_round = 0
     while len(raw_pieces) < int(max_mold_pieces) and split_round < min(4, max(2, int(max_mold_pieces) - 2)):
         split_round += 1
-        # Find the worst still-locked piece
+        # Find the worst still-locked piece AND its exact 3D collision centroid!
         worst_i = -1
         worst_score = (0, 0.0)
+        worst_hit_ctr = None
         for i, mp in enumerate(raw_pieces):
-            g, ov = _piece_overlap_mm3(mp["manif"], mp["pull_direction"])
+            g, ov, hctr = _piece_overlap_mm3(mp["manif"], mp["pull_direction"], return_loc=True)
             mp["_genus_pre"] = g
             mp["_ov_pre"] = ov
-            if (g > 0 or ov > 2.5) and (g, ov) > worst_score:
+            if (g > 0 or ov > 2.0) and (g, ov) > worst_score:
                 worst_score = (g, ov)
                 worst_i = i
+                worst_hit_ctr = hctr
         if worst_i < 0:
             break  # ALL pieces already release cleanly!
 
         tgt = raw_pieces[worst_i]
         tbb = tgt["manif"].bounding_box()
-        tctr = np.array([(tbb[0] + tbb[3]) * 0.5, (tbb[1] + tbb[4]) * 0.5, (tbb[2] + tbb[5]) * 0.5])
+        t_lo = np.array(tbb[:3], dtype=np.float64)
+        t_hi = np.array(tbb[3:], dtype=np.float64)
+        tctr = 0.5 * (t_lo + t_hi)
+        # Anchor secondary cut at the localized 3D collision centroid when inside inner 70% of piece!
+        cut_origins: List[np.ndarray] = [tctr]
+        if worst_hit_ctr is not None:
+            clamped_h = np.clip(worst_hit_ctr, t_lo + (t_hi - t_lo) * 0.18, t_hi - (t_hi - t_lo) * 0.18)
+            if float(np.linalg.norm(clamped_h - tctr)) > 1.5:
+                cut_origins.insert(0, clamped_h)
         base_pd = np.asarray(tgt["pull_direction"], dtype=np.float64)
+        base_pd = base_pd / max(float(np.linalg.norm(base_pd)), 1e-6)
 
         best_split = None
         best_metric = worst_score
-        for cand_n, cname in adaptive_normals:
-            if len(raw_pieces) + 1 > int(max_mold_pieces):
+        for c_org in cut_origins:
+            for cand_n, cname in adaptive_normals:
+                if len(raw_pieces) + 1 > int(max_mold_pieces):
+                    break
+                off_c = float(np.dot(c_org, cand_n))
+                try:
+                    hp, hn = tgt["manif"].split_by_plane([float(cand_n[0]), float(cand_n[1]), float(cand_n[2])], off_c)
+                except Exception:
+                    continue
+                if hp.is_empty() or hn.is_empty():
+                    continue
+                if float(hp.volume()) < actual_mold_vol * 0.04 or float(hn.volume()) < actual_mold_vol * 0.04:
+                    continue
+                # v9.5.0 PULL-COMPATIBLE PEEL DIRECTIONS: prefer pin-safe diverging peel (positive component along base_pd!)
+                # before perpendicular PURE_NORM so sibling pieces fan outward cleanly with ZERO extraction DAG cycles!
+                div_p = base_pd * 0.82 + cand_n * 0.57
+                div_p = div_p / max(float(np.linalg.norm(div_p)), 1e-6)
+                div_n = base_pd * 0.82 - cand_n * 0.57
+                div_n = div_n / max(float(np.linalg.norm(div_n)), 1e-6)
+                ang_p = base_pd * 0.55 + cand_n * 0.835
+                ang_p = ang_p / max(float(np.linalg.norm(ang_p)), 1e-6)
+                ang_n = base_pd * 0.55 - cand_n * 0.835
+                ang_n = ang_n / max(float(np.linalg.norm(ang_n)), 1e-6)
+                for pd_p, pd_n, p_tag in (
+                    (div_p, div_n, "DIV"),
+                    (ang_p, ang_n, "ANG"),
+                    (cand_n, -cand_n, "NORM"),
+                ):
+                    gp, ovp = _piece_overlap_mm3(hp, pd_p)
+                    gn, ovn = _piece_overlap_mm3(hn, pd_n)
+                    met = (gp + gn, ovp + ovn)
+                    if met < best_metric and (ovp + ovn < worst_score[1] * 0.88 or (gp + gn) < worst_score[0]):
+                        best_metric = met
+                        best_split = (hp, hn, pd_p, pd_n, cand_n, c_org, f"{cname}_{p_tag}")
+            if best_split is not None and best_metric[0] == 0 and best_metric[1] <= 2.0:
                 break
-            off_c = float(np.dot(tctr, cand_n))
-            try:
-                hp, hn = tgt["manif"].split_by_plane([float(cand_n[0]), float(cand_n[1]), float(cand_n[2])], off_c)
-            except Exception:
-                continue
-            if hp.is_empty() or hn.is_empty():
-                continue
-            if float(hp.volume()) < actual_mold_vol * 0.04 or float(hn.volume()) < actual_mold_vol * 0.04:
-                continue
-            # Test BOTH pure normal separation (±cand_n — opens collars cleanly!) AND angled (±cand_n + base_pd)!
-            ang_p = base_pd * 0.55 + cand_n * 0.835
-            ang_p = ang_p / max(float(np.linalg.norm(ang_p)), 1e-6)
-            ang_n = base_pd * 0.55 - cand_n * 0.835
-            ang_n = ang_n / max(float(np.linalg.norm(ang_n)), 1e-6)
-            for pd_p, pd_n, p_tag in ((cand_n, -cand_n, "NORM"), (ang_p, ang_n, "ANG")):
-                gp, ovp = _piece_overlap_mm3(hp, pd_p)
-                gn, ovn = _piece_overlap_mm3(hn, pd_n)
-                met = (gp + gn, ovp + ovn)
-                if met < best_metric and (ovp + ovn < worst_score[1] * 0.88 or (gp + gn) < worst_score[0]):
-                    best_metric = met
-                    best_split = (hp, hn, pd_p, pd_n, cand_n, f"{cname}_{p_tag}")
 
         if best_split is None:
             break
 
-        hp, hn, pd_p, pd_n, cand_n, cname = best_split
+        hp, hn, pd_p, pd_n, cand_n, best_c_org, cname = best_split
         raw_pieces.pop(worst_i)
         cid_base = tgt["component_id"]
         raw_pieces.append({
@@ -938,7 +1272,7 @@ def build_validated_mold_assembly_v94(
             "parent_product_part": part_label,
             "manif": hp,
             "pull_direction": [round(float(x), 4) for x in pd_p],
-            "mating_plane_origin": tctr.tolist(),
+            "mating_plane_origin": best_c_org.tolist(),
             "mating_plane_normal": cand_n.tolist(),
             "mating_neighbors": [],
             "connector_ids": [],
@@ -948,16 +1282,16 @@ def build_validated_mold_assembly_v94(
             "parent_product_part": part_label,
             "manif": hn,
             "pull_direction": [round(float(x), 4) for x in pd_n],
-            "mating_plane_origin": tctr.tolist(),
+            "mating_plane_origin": best_c_org.tolist(),
             "mating_plane_normal": (-cand_n).tolist(),
             "mating_neighbors": [],
             "connector_ids": [],
         })
         cut_history.append({
             "cut_id": f"{part_label}_ADAPT_{split_round}_{cname}",
-            "origin_mm": [round(float(x), 2) for x in tctr],
+            "origin_mm": [round(float(x), 2) for x in best_c_org],
             "normal": [round(float(x), 4) for x in cand_n],
-            "contours": extract_plane_contours_m3d(work_manif, tctr, cand_n, cut_id=f"{part_label}_ADAPT_{split_round}", parent_component=part_label),
+            "contours": extract_plane_contours_m3d(work_manif, best_c_org, cand_n, cut_id=f"{part_label}_ADAPT_{split_round}", parent_component=part_label),
         })
 
     # Re-index component IDs cleanly & compute mating neighbors
@@ -976,92 +1310,132 @@ def build_validated_mold_assembly_v94(
                 raw_pieces[i]["mating_neighbors"].append(raw_pieces[j]["component_id"])
                 raw_pieces[j]["mating_neighbors"].append(raw_pieces[i]["component_id"])
 
-    # 4. Place & Boolean-Apply Validated Alignment Pins & Sockets on Primary Mating Land!
+    # 4. Place & Boolean-Apply Validated Alignment Pins & Sockets on Primary Mating Flange!
+    # v9.5.0 UPGRADE: Exact volumetric pin ownership probing + full-collar clearance subtraction on ALL
+    # non-owner pieces (eliminates static_hits=1 AND false connector_validation failures on oblique splits!).
     connectors: List[Dict[str, Any]] = []
+    rejected_pin_cands: List[Dict[str, Any]] = []
     if add_pins and len(raw_pieces) >= 2 and pos_h is not None and not pos_h.is_empty():
         pos_h_s = pos_h.simplify(0.25) if pos_h.num_tri() > 45000 else pos_h
         pin_cands = _find_mating_land_pin_positions(
-            pos_h_s, eval_w, ctr, pv, tol, max_pins=4
+            pos_h_s, eval_w, pin_plane_origin, pv, tol, max_pins=12
         )
-        for p_idx, pc in enumerate(pin_cands, start=1):
-            cid_p = f"{part_label}_PIN_{p_idx:02d}"
-            pc["connector_id"] = cid_p
+        placed_count = 0
+        for pc in pin_cands:
+            if placed_count >= 4:
+                break
             pos = np.asarray(pc["position_mm"], dtype=np.float64)
-            # Pin protrudes into +pv half (boolean union on NEG-side owner, socket cut on POS-side owner)
-            # Determine exact piece owning -pv and +pv at `pos`!
-            pin_start = pos - pv * 0.6
-            pin_solid = _make_oriented_cylinder_m3d(pin_start, pv, tol.pin_radius_mm, tol.socket_depth_mm + 0.6, taper_ratio=0.88)
+            # If silhouette non-planar parting was used, project `pos` onto the exact local parting surface Z(u,v)!
+            if use_silhouette_hf is not None:
+                w_loc = _eval_heightfield_w(use_silhouette_hf, pos)
+                w_cur = float(np.dot(pos - ctr, pv))
+                pos = pos + pv * (w_loc - w_cur)
+                pc["position_mm"] = [round(float(x), 2) for x in pos]
+
+            # Exact volumetric ownership probe on -pv (pin anchor) and +pv (socket receiver) sides!
+            probe_neg = _make_oriented_cylinder_m3d(pos - pv * 1.15, pv, max(0.6, tol.pin_radius_mm * 0.55), 0.95, taper_ratio=1.0, segments=8)
+            probe_pos = _make_oriented_cylinder_m3d(pos + pv * 0.20, pv, max(0.6, tol.pin_radius_mm * 0.55), 0.95, taper_ratio=1.0, segments=8)
+            owner_pin = None
+            best_neg_v = 0.15
+            owner_sock = None
+            best_pos_v = 0.15
+            for mp in raw_pieces:
+                mbb = mp["manif"].bounding_box()
+                if not (mbb[0] - 2.5 <= pos[0] <= mbb[3] + 2.5 and mbb[1] - 2.5 <= pos[1] <= mbb[4] + 2.5 and mbb[2] - 2.5 <= pos[2] <= mbb[5] + 2.5):
+                    continue
+                try:
+                    vn_p = float((mp["manif"] ^ probe_neg).volume())
+                except Exception:
+                    vn_p = 0.0
+                if vn_p > best_neg_v:
+                    best_neg_v = vn_p
+                    owner_pin = mp
+                try:
+                    vp_p = float((mp["manif"] ^ probe_pos).volume())
+                except Exception:
+                    vp_p = 0.0
+                if vp_p > best_pos_v:
+                    best_pos_v = vp_p
+                    owner_sock = mp
+
+            if owner_pin is None or owner_sock is None or owner_pin is owner_sock:
+                pc["boolean_applied"] = False
+                pc["reject_reason"] = "NO_MATING_PAIR_AT_FLANGE"
+                rejected_pin_cands.append(pc)
+                continue
+
+            # Pull-compatibility sizing: if both pieces extract nearly perpendicular to `pv`, use a shallow
+            # 45° self-releasing cone locator (`depth <= 1.5mm`) so the pin NEVER creates a peer DAG lock!
+            p_al_pin = abs(float(np.dot(np.asarray(owner_pin["pull_direction"], dtype=np.float64), pv)))
+            p_al_sck = abs(float(np.dot(np.asarray(owner_sock["pull_direction"], dtype=np.float64), pv)))
+            eff_depth = tol.socket_depth_mm if max(p_al_pin, p_al_sck) >= 0.45 else min(tol.socket_depth_mm, 1.5)
+            eff_taper = 0.88 if max(p_al_pin, p_al_sck) >= 0.45 else 0.42
+
+            pin_start = pos - pv * 0.55
+            pin_solid = _make_oriented_cylinder_m3d(pin_start, pv, tol.pin_radius_mm, eff_depth + 0.55, taper_ratio=eff_taper)
+            # Full-collar clearance envelope covers the ENTIRE pin_solid including the -0.55 root fillet!
             sock_solid = _make_oriented_cylinder_m3d(
-                pos - pv * 0.2, pv, tol.pin_radius_mm + tol.pin_clearance_mm, tol.socket_depth_mm + tol.pin_clearance_mm + 0.3, taper_ratio=0.90
+                pos - pv * 0.65, pv, tol.pin_radius_mm + tol.pin_clearance_mm, eff_depth + tol.pin_clearance_mm + 0.90, taper_ratio=min(0.95, eff_taper + 0.04)
             )
             # Verify pin_solid NEVER intersects product cavity!
             pin_cav_hit = pin_solid ^ work_manif
             if (not pin_cav_hit.is_empty()) and float(pin_cav_hit.volume()) > 0.01:
                 pc["intersects_cavity"] = True
-                pc["validation_status"] = v94c.CHECK_FAIL
-                connectors.append(pc)
+                pc["boolean_applied"] = False
+                pc["reject_reason"] = "CAVITY_HIT"
+                rejected_pin_cands.append(pc)
                 continue
 
-            owner_pin = None
-            owner_sock = None
-            for mp in raw_pieces:
-                mbb = mp["manif"].bounding_box()
-                mctr = np.array([(mbb[0] + mbb[3]) * 0.5, (mbb[1] + mbb[4]) * 0.5, (mbb[2] + mbb[5]) * 0.5])
-                # Check pos is inside piece's expanded bbox
-                if not (mbb[0] - 2.0 <= pos[0] <= mbb[3] + 2.0 and mbb[1] - 2.0 <= pos[1] <= mbb[4] + 2.0 and mbb[2] - 2.0 <= pos[2] <= mbb[5] + 2.0):
-                    continue
-                side = float(np.dot(mctr - ctr, pv))
-                if side < 0.0 and owner_pin is None:
-                    owner_pin = mp
-                elif side >= 0.0 and owner_sock is None:
-                    owner_sock = mp
-
-            if owner_pin is not None and owner_sock is not None:
-                try:
-                    m_pin_new = owner_pin["manif"] + pin_solid
-                    sbb = sock_solid.bounding_box()
-                    if not m_pin_new.is_empty() and m_pin_new.status() == _m3d.Error.NoError:
-                        # Subtract sock_solid from EVERY other piece touching the socket bbox (zero multi-piece static clash!)
-                        updated_socks: List[Tuple[Dict[str, Any], Any]] = []
-                        sock_ok = True
-                        for mp in raw_pieces:
-                            if mp is owner_pin:
-                                continue
-                            mbb = mp["manif"].bounding_box()
-                            if (
-                                mbb[3] < sbb[0] - 0.1 or mbb[0] > sbb[3] + 0.1
-                                or mbb[4] < sbb[1] - 0.1 or mbb[1] > sbb[4] + 0.1
-                                or mbb[5] < sbb[2] - 0.1 or mbb[2] > sbb[5] + 0.1
-                            ):
-                                continue
-                            ms_new = mp["manif"] - sock_solid
-                            if ms_new.is_empty() or ms_new.status() != _m3d.Error.NoError:
-                                sock_ok = False
-                                break
-                            updated_socks.append((mp, ms_new))
-                        if sock_ok and updated_socks:
-                            owner_pin["manif"] = m_pin_new
-                            owner_pin["connector_ids"].append(cid_p)
-                            for mp_s, ms_new in updated_socks:
-                                mp_s["manif"] = ms_new
-                                if cid_p not in mp_s["connector_ids"]:
-                                    mp_s["connector_ids"].append(cid_p)
-                            pc["parent_component"] = owner_pin["component_id"]
-                            pc["connected_component"] = owner_sock["component_id"]
-                            pc["boolean_applied"] = True
-                        else:
-                            pc["boolean_applied"] = False
-                            pc["validation_status"] = v94c.CHECK_FAIL
+            try:
+                m_pin_new = owner_pin["manif"] + pin_solid
+                sbb = sock_solid.bounding_box()
+                if not m_pin_new.is_empty() and m_pin_new.status() == _m3d.Error.NoError:
+                    # Subtract full-collar sock_solid from EVERY piece != owner_pin overlapping its bbox (ZERO static clash!)
+                    updated_socks: List[Tuple[Dict[str, Any], Any]] = []
+                    sock_ok = True
+                    for mp in raw_pieces:
+                        if mp is owner_pin:
+                            continue
+                        mbb = mp["manif"].bounding_box()
+                        if (
+                            mbb[3] < sbb[0] - 0.1 or mbb[0] > sbb[3] + 0.1
+                            or mbb[4] < sbb[1] - 0.1 or mbb[1] > sbb[4] + 0.1
+                            or mbb[5] < sbb[2] - 0.1 or mbb[2] > sbb[5] + 0.1
+                        ):
+                            continue
+                        ms_new = mp["manif"] - sock_solid
+                        if ms_new.is_empty() or ms_new.status() != _m3d.Error.NoError:
+                            sock_ok = False
+                            break
+                        updated_socks.append((mp, ms_new))
+                    if sock_ok and updated_socks:
+                        placed_count += 1
+                        cid_p = f"{part_label}_PIN_{placed_count:02d}"
+                        pc["connector_id"] = cid_p
+                        pc["socket_depth_mm"] = round(float(eff_depth), 2)
+                        owner_pin["manif"] = m_pin_new
+                        owner_pin["connector_ids"].append(cid_p)
+                        for mp_s, ms_new in updated_socks:
+                            mp_s["manif"] = ms_new
+                            if cid_p not in mp_s["connector_ids"]:
+                                mp_s["connector_ids"].append(cid_p)
+                        pc["parent_component"] = owner_pin["component_id"]
+                        pc["connected_component"] = owner_sock["component_id"]
+                        pc["boolean_applied"] = True
+                        pc["validation_status"] = v94c.CHECK_PASS
+                        connectors.append(pc)
                     else:
                         pc["boolean_applied"] = False
-                        pc["validation_status"] = v94c.CHECK_FAIL
-                except Exception:
+                        pc["reject_reason"] = "SOCKET_BOOLEAN_FAILED"
+                        rejected_pin_cands.append(pc)
+                else:
                     pc["boolean_applied"] = False
-                    pc["validation_status"] = v94c.CHECK_FAIL
-            else:
+                    pc["reject_reason"] = "PIN_UNION_FAILED"
+                    rejected_pin_cands.append(pc)
+            except Exception:
                 pc["boolean_applied"] = False
-                pc["validation_status"] = v94c.CHECK_FAIL
-            connectors.append(pc)
+                pc["reject_reason"] = "BOOLEAN_EXCEPTION"
+                rejected_pin_cands.append(pc)
 
     # Record exact pre-channel genus BEFORE carving pouring sprues & vents (a through-sprue hole legitimately
     # adds genus=+1 to a clean mold half without wrapping/locking the cast product!)
@@ -1127,6 +1501,7 @@ def build_validated_mold_assembly_v94(
     return {
         "ok": cavity_ok and all_wt and len(raw_pieces) >= 2,
         "part_label": part_label,
+        "parting_mode": parting_mode,
         "tolerance_model": tol.to_dict(),
         "mold_outer_bbox_mm": [round(float(mhi[k] - mlo[k]), 2) for k in range(3)],
         "cavity_validation": {

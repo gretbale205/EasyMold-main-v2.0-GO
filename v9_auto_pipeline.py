@@ -79,15 +79,30 @@ def dispatch_strategy_generation(
         return res
 
     if st == "KIT_SPLIT":
-        from . import v93_kit_and_demold_engine as vkd
-        res = vkd.build_verified_kit_split_v93(
+        from . import v941_kit_production_engine as v95k
+        preset = str(getattr(props, "v94_printer_preset", "FDM_04") if props is not None else "FDM_04")
+        en_sil = bool(getattr(props, "v95_enable_silhouette_parting", True) if props is not None else True)
+        allow_rep = bool(getattr(props, "v95_allow_user_approved_repair", False) if props is not None else False)
+        res = v95k.run_v941_kit_production_pipeline(
             source,
             props=props,
-            context=ctx,
+            printer_profile=preset,
+            max_product_parts=4,
+            max_mold_pieces_per_subpart=4,
+            max_repair_iterations=int(getattr(props, "v94_max_repair_iterations", 2) if props is not None else 2),
+            enable_silhouette_parting=en_sil,
+            allow_user_approved_repair=allow_rep,
             materialize_in_scene=True,
+            context=ctx,
         )
+        ks = res.get("kit_summary") or {}
         res = dict(res or {})
+        res["ok"] = (not res.get("blocked_by_source_gate")) and int(ks.get("total_mold_components", 0)) >= 2
         res["executed_strategy"] = "KIT_SPLIT"
+        res["summary_tr"] = (
+            f"v9.5 KIT_SPLIT: {ks.get('product_part_count', 0)} ürün -> {ks.get('total_mold_components', 0)} kalıp "
+            f"(Kilit ↓%{ks.get('product_lock_reduction_pct', 0):.1f}, {ks.get('kit_checks_passed', 0)}/16 kapı)."
+        )
         return res
 
     if st == "HYBRID_SILICONE":
